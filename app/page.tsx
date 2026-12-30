@@ -725,6 +725,8 @@ export default function Home() {
                 target="_blank" rel="noopener noreferrer">Facebook</a>
               <a href="https://www.linkedin.com/sharing/share-offsite/?url=https%3A%2F%2Fpreflight-pro.vercel.app"
                 target="_blank" rel="noopener noreferrer">LinkedIn</a>
+              <span aria-hidden="true">·</span>
+              <a href="/licenses">Licenses</a>
             </p>
           </section>
         </div>

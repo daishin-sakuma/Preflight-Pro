@@ -5,6 +5,8 @@
   "description": "Preflight Pro — 印刷入稿データの校正・プリフライトチェックツール (クライアントサイド解析)",
   "scripts": {
     "dev": "next dev",
+    "licenses": "node scripts/gen-licenses.mjs",
+    "prebuild": "npm run licenses",
     "build": "next build",
     "start": "next start",
     "postinstall": "node scripts/copy-worker.mjs",

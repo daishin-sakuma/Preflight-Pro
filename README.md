@@ -75,6 +75,20 @@ npm run build     # プロダクションビルド
 - `postinstall` が pdf.js worker を `public/` に配置します
 - 環境変数等の設定は不要です
 
+## ライセンス表記
+
+使用しているフォント・アイコン・ライブラリは、アプリの [Licenses ページ](https://preflight-pro.vercel.app/licenses)に掲載しています。原文は [`public/THIRD-PARTY-LICENSES.txt`](public/THIRD-PARTY-LICENSES.txt) にあります。
+
+| 種類 | 名称 | ライセンス |
+|------|------|-----------|
+| フォント | Figtree / Zen Kaku Gothic New | SIL Open Font License 1.1 |
+| アイコン | Lucide (一部改変。Feather 由来のものを含む) | ISC / MIT |
+| 主なライブラリ | Next.js / React / Three.js / React Three Fiber / drei | MIT |
+| 主なライブラリ | PDF.js | Apache License 2.0 |
+| 主なライブラリ | pako | MIT / zlib |
+
+一覧は `npm run licenses` で生成します (`npm run build` の前にも自動で実行)。依存パッケージやフォント、アイコンを追加したときは `scripts/gen-licenses.mjs` に追記してください。
+
 ## 制限事項
 
 - 総インキ量のピクセル判定はRGBレンダリングからの近似です (ベクターのCMYK指定値は正確)。CMYK画像の正確なTACはPhotoshop等でご確認ください

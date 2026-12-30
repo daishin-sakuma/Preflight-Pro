@@ -412,6 +412,21 @@ input[type="number"] { width: 76px; min-width: 0; }
 .landingList li::before { content: '▸'; position: absolute; left: 0; color: var(--subtle); }
 .landingLinks { display: flex; gap: var(--space-4); flex-wrap: wrap; align-items: center; font-size: var(--fs-xs); }
 
+/* /licenses: name · use · license id */
+a.logo { text-decoration: none; }
+.licenseList { list-style: none; margin-bottom: var(--space-9); }
+.licenseList li {
+  display: grid; grid-template-columns: 5fr 7fr 3fr; gap: var(--space-2) var(--space-6);
+  padding: var(--space-4) 0; border-bottom: 1px solid var(--border);
+}
+.licenseName { overflow-wrap: anywhere; }
+.licenseVersion { margin-left: var(--space-3); font-size: var(--fs-xs); color: var(--subtle); }
+.licenseId { color: var(--text); text-align: right; }
+@media (max-width: 560px) {
+  .licenseList li { grid-template-columns: 1fr auto; }
+  .licenseList li > :nth-child(2) { grid-row: 2; grid-column: 1 / -1; }
+}
+
 .confirmActions { margin-top: var(--space-8); text-align: center; }
 /* full-width footer action bar spanning both confirm columns: helper text
    on the left, primary action right-aligned (professional dialog pattern).

@@ -79,6 +79,8 @@ npm run build     # プロダクションビルド
 
 Preflight Pro は [MIT License](LICENSE) で公開しています。同梱・使用しているフォントやライブラリには、それぞれのライセンスが適用されます。
 
+「Preflight Pro」の名称、ロゴ、アイコンは MIT License の対象外です。独自の版を公開するときは、自分の名称とロゴに置き換えてください。詳しくは [TRADEMARKS.md](TRADEMARKS.md) を参照してください。
+
 ### 使用しているフォント・アイコン・ライブラリ
 
 使用しているフォント・アイコン・ライブラリは、アプリの [Licenses ページ](https://preflight-pro.vercel.app/licenses)に掲載しています。原文は [`public/THIRD-PARTY-LICENSES.txt`](public/THIRD-PARTY-LICENSES.txt) にあります。

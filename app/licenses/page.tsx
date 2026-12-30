@@ -31,6 +31,10 @@ export default function LicensesPage() {
             under its own license. The <a href="/THIRD-PARTY-LICENSES.txt">full license texts</a> include
             the copyright notices.
           </p>
+          <p>
+            The Preflight Pro name, logo and icon are not covered by the MIT License. See the{' '}
+            <a href="https://github.com/daishin-sakuma/Preflight-Pro/blob/main/TRADEMARKS.md" target="_blank" rel="noopener noreferrer">name and logo policy</a>.
+          </p>
           {groups.map((g) => (
             <div key={g.id}>
               <h2 id={g.id}>{g.title}</h2>

@@ -5,7 +5,7 @@ The [MIT License](./LICENSE) in this repository covers the source code and docum
 The Brand means the name “Preflight Pro”, and the logo and icon artwork, including the artwork in these files:
 
 - `public/favicon.svg`, `public/favicon.ico`, `public/favicon-96x96.png`, `public/logo.png`, `public/apple-touch-icon.png`, `public/web-app-manifest-*.png`
-- `app/opengraph-image.png`, `app/twitter-image.png`
+- `app/opengraph-image.png`, `app/twitter-image.png`, `brand/og.html`
 
 ## You may, without asking
 

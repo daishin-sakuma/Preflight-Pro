@@ -2,6 +2,7 @@
   "name": "preflight-pro",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "description": "Preflight Pro — 印刷入稿データの校正・プリフライトチェックツール (クライアントサイド解析)",
   "scripts": {
     "dev": "next dev",

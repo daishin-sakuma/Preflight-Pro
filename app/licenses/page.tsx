@@ -25,7 +25,9 @@ export default function LicensesPage() {
         <section className="landing">
           <h1>Licenses</h1>
           <p>
-            Preflight Pro is built with the open-source fonts, icons and software below. Each one remains
+            Preflight Pro is open source under the{' '}
+            <a href="https://github.com/daishin-sakuma/Preflight-Pro/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a>.
+            It is built with the open-source fonts, icons and software below. Each one remains
             under its own license. The <a href="/THIRD-PARTY-LICENSES.txt">full license texts</a> include
             the copyright notices.
           </p>

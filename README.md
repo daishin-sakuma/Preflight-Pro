@@ -75,7 +75,11 @@ npm run build     # プロダクションビルド
 - `postinstall` が pdf.js worker を `public/` に配置します
 - 環境変数等の設定は不要です
 
-## ライセンス表記
+## ライセンス
+
+Preflight Pro は [MIT License](LICENSE) で公開しています。同梱・使用しているフォントやライブラリには、それぞれのライセンスが適用されます。
+
+### 使用しているフォント・アイコン・ライブラリ
 
 使用しているフォント・アイコン・ライブラリは、アプリの [Licenses ページ](https://preflight-pro.vercel.app/licenses)に掲載しています。原文は [`public/THIRD-PARTY-LICENSES.txt`](public/THIRD-PARTY-LICENSES.txt) にあります。
 

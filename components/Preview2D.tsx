@@ -10,10 +10,12 @@
 // `finished` mode (all overlays off) crops to the trim box so the 2D view shows
 // the trimmed finished piece — matching the 3D preview's behaviour.
 
+import { IconMinus, IconPlus } from '@/components/Icons';
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import type { AnalysisResult, MarkerKind, PageGeom, Settings } from '@/lib/types';
 import { pageRenderScale } from '@/lib/types';
 import { renderOverlays, applyWhiteOverprintSim, MARKER_STYLE } from '@/lib/overlay';
+import { L, type Locale } from '@/lib/i18n';
 
 export { MARKER_STYLE };
 
@@ -34,6 +36,7 @@ interface Props {
   markerKind: MarkerKind | null;   // active problem-spot overlay
   simWhiteOp: boolean;             // simulate white-overprint objects vanishing
   finished: boolean;               // all overlays off → show the trimmed finished piece
+  locale: Locale;                  // active language: the overlay text is redrawn on a switch
 }
 
 // max pixels a re-rendered page canvas may use (~96MB at 4 bytes/px)
@@ -55,8 +58,12 @@ function cropToTrim(src: HTMLCanvasElement, geom: PageGeom, scale: number): HTML
   return out;
 }
 
+// on-screen size of overlay annotations relative to their nominal px sizes
+// (lib/overlay.ts draws a label at 14px × this)
+const ANNOTATION_SCALE = 0.82;
+
 const Preview2D = forwardRef<Preview2DHandle, Props>(function Preview2D(
-  { result, settings, pageIdx, showTac, showGuides, showDims, showBleed, markerKind, simWhiteOp, finished }, ref,
+  { result, settings, pageIdx, showTac, showGuides, showDims, showBleed, markerKind, simWhiteOp, finished, locale }, ref,
 ) {
   const baseRef = useRef<HTMLCanvasElement>(null);
   const overRef = useRef<HTMLCanvasElement>(null);
@@ -67,6 +74,9 @@ const Preview2D = forwardRef<Preview2DHandle, Props>(function Preview2D(
   const view = useRef({ z: 1, fitZ: 1, tx: 0, ty: 0 });
   const [pct, setPct] = useState(100);
   const drag = useRef<{ x: number; y: number } | null>(null);
+  // true while the view is exactly the fitted one (nobody zoomed or panned)
+  const atFit = useRef(true);
+  const vpSize = useRef({ w: 0, h: 0 });
   // touch: active pointers + pinch baseline (2-finger pinch zoom / pan)
   const pointers = useRef(new Map<number, { x: number; y: number }>());
   const pinch = useRef<{ dist: number; mx: number; my: number } | null>(null);
@@ -91,13 +101,29 @@ const Preview2D = forwardRef<Preview2DHandle, Props>(function Preview2D(
     if (l) l.style.transition = on ? 'transform var(--dur) ease' : 'none';
   }, []);
 
+  // Annotations (labels, guide lines) keep a constant size on screen: they
+  // are drawn for the zoom they were last painted at (`annoZ`), and repainted
+  // once the zoom has settled somewhere else.
+  const annoZ = useRef(0);
+  const annoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [annoTick, setAnnoTick] = useState(0);
+  const scheduleAnno = useCallback((delay = 180) => {
+    if (annoTimer.current) clearTimeout(annoTimer.current);
+    annoTimer.current = setTimeout(() => {
+      const z = view.current.z, drawn = annoZ.current;
+      if (!drawn || Math.abs(z - drawn) / drawn > 0.04) setAnnoTick((t) => t + 1);
+    }, delay);
+  }, []);
+  useEffect(() => () => { if (annoTimer.current) clearTimeout(annoTimer.current); }, []);
+
   const apply = useCallback(() => {
     const l = layerRef.current;
     if (!l) return;
     const v = view.current;
     l.style.transform = `translate(${v.tx}px, ${v.ty}px) scale(${v.z})`;
     setPct(Math.round((v.z / (v.fitZ || 1)) * 100));
-  }, []);
+    scheduleAnno();
+  }, [scheduleAnno]);
 
   // fit the currently displayed canvas into the viewport (= 100%)
   const fit = useCallback(() => {
@@ -108,6 +134,8 @@ const Preview2D = forwardRef<Preview2DHandle, Props>(function Preview2D(
     if (!vw || !vh || !cw || !ch) return;
     const z = Math.min(vw / cw, vh / ch) * 0.92;
     view.current = { z, fitZ: z, tx: (vw - cw * z) / 2, ty: (vh - ch * z) / 2 };
+    atFit.current = true;
+    vpSize.current = { w: vw, h: vh };
     l.style.width = `${cw}px`;
     l.style.height = `${ch}px`;
     apply();
@@ -162,15 +190,17 @@ const Preview2D = forwardRef<Preview2DHandle, Props>(function Preview2D(
     v.tx = px - cx * nz;
     v.ty = py - cy * nz;
     v.z = nz;
+    atFit.current = false;
     setSmooth(smooth);
     apply();
     if (smooth) {
+      scheduleAnno(340);             // after the eased zoom has finished
       if (smoothTimer.current) clearTimeout(smoothTimer.current);
       smoothTimer.current = setTimeout(() => { setSmooth(false); scheduleHiRes(); }, 320);
     } else {
       scheduleHiRes();
     }
-  }, [apply, scheduleHiRes, setSmooth]);
+  }, [apply, scheduleHiRes, setSmooth, scheduleAnno]);
 
   // Button zoom: add/subtract a fixed 10 percentage points of the fit size
   // (relative to fit = 100%), so 114% → 124% → 134% … The offset is additive,
@@ -189,9 +219,10 @@ const Preview2D = forwardRef<Preview2DHandle, Props>(function Preview2D(
   const fitAndRevert = useCallback(() => {
     setSmooth(true);
     fit();
+    scheduleAnno(340);
     if (smoothTimer.current) clearTimeout(smoothTimer.current);
     smoothTimer.current = setTimeout(() => { setSmooth(false); scheduleHiRes(); }, 320);
-  }, [fit, scheduleHiRes, setSmooth]);
+  }, [fit, scheduleHiRes, setSmooth, scheduleAnno]);
 
   // imperative zoom controls for keyboard shortcuts driven from the page
   useImperativeHandle(ref, () => ({
@@ -214,14 +245,29 @@ const Preview2D = forwardRef<Preview2DHandle, Props>(function Preview2D(
     return () => vp.removeEventListener('wheel', onWheel);
   }, [zoomAt]);
 
-  // refit when the viewport resizes
+  // Viewport resized (window resize, the results panel changing the column
+  // height, a mobile browser bar sliding away …): refit only if the view was
+  // still the fitted one. A view the user zoomed or panned keeps its zoom —
+  // the point at the centre stays at the centre, and only the "100% = fit"
+  // reference is updated.
   useEffect(() => {
     const vp = viewportRef.current;
     if (!vp || typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(() => fit());
+    const ro = new ResizeObserver(() => {
+      const base = baseRef.current;
+      const vw = vp.clientWidth, vh = vp.clientHeight;
+      if (!vw || !vh) return;
+      if (atFit.current || !base || !base.width || !base.height || !vpSize.current.w) { fit(); return; }
+      const v = view.current;
+      v.tx += (vw - vpSize.current.w) / 2;
+      v.ty += (vh - vpSize.current.h) / 2;
+      v.fitZ = Math.min(vw / base.width, vh / base.height) * 0.92;
+      vpSize.current = { w: vw, h: vh };
+      apply();
+    });
     ro.observe(vp);
     return () => ro.disconnect();
-  }, [fit]);
+  }, [fit, apply]);
 
   const lastPageKey = useRef('');
 
@@ -264,11 +310,27 @@ const Preview2D = forwardRef<Preview2DHandle, Props>(function Preview2D(
       apply();
     }
 
+  }, [result, settings, pageIdx, simWhiteOp, finished, loadedScale, fit, apply, setSmooth]);
+
+  // draw the overlays (after the effect above has sized the canvases and set
+  // the zoom). Runs again when the zoom settled at another level (annoTick),
+  // and when the language changes: lib/overlay.ts draws its labels in the
+  // active one.
+  useEffect(() => {
+    const over = overRef.current;
+    if (!over || !over.width) return;
     over.getContext('2d')!.clearRect(0, 0, over.width, over.height);
-    if (!finished) {
-      renderOverlays(over, { result, settings, pageIdx, showTac, showGuides, showDims, showBleed, markerKind, scaleOverride: scale });
-    }
-  }, [result, settings, pageIdx, showTac, showGuides, showDims, showBleed, markerKind, simWhiteOp, finished, loadedScale, fit, apply, setSmooth]);
+    const z = view.current.z;
+    annoZ.current = z;
+    if (finished || !result.previews[pageIdx]) return;
+    const pageBase = pageRenderScale(result, pageIdx);
+    const useHi = hiResCanvas.current && Math.abs(loadedScale - pageBase) > 1e-6;
+    renderOverlays(over, {
+      result, settings, pageIdx, showTac, showGuides, showDims, showBleed, markerKind,
+      scaleOverride: useHi ? loadedScale : pageBase,
+      uiScale: ANNOTATION_SCALE / (z || 1),
+    });
+  }, [result, settings, pageIdx, showTac, showGuides, showDims, showBleed, markerKind, simWhiteOp, finished, loadedScale, annoTick, locale]);
 
 
   return (
@@ -299,12 +361,14 @@ const Preview2D = forwardRef<Preview2DHandle, Props>(function Preview2D(
           const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
           view.current.tx += mx - pinch.current.mx;
           view.current.ty += my - pinch.current.my;
+          atFit.current = false;
           const r = (e.currentTarget as HTMLDivElement).getBoundingClientRect();
           zoomAt(mx - r.left, my - r.top, pinch.current.dist > 0 ? dist / pinch.current.dist : 1);
           pinch.current = { dist, mx, my };
         } else if (drag.current) {
           view.current.tx += e.clientX - drag.current.x;
           view.current.ty += e.clientY - drag.current.y;
+          atFit.current = false;
           drag.current = { x: e.clientX, y: e.clientY };
           apply();
         }
@@ -331,10 +395,10 @@ const Preview2D = forwardRef<Preview2DHandle, Props>(function Preview2D(
         />
       </div>
       <div className="zoomCtl" onPointerDown={(e) => e.stopPropagation()}>
-        <button title="Zoom out" onClick={() => zoomStep(-1)}>−</button>
-        <span className="zoomPct">{pct}%</span>
-        <button title="Zoom in" onClick={() => zoomStep(1)}>＋</button>
-        <button title="Fit to view" onClick={fitAndRevert}>Fit</button>
+        <button title={L('Zoom out', '縮小')} aria-label={L('Zoom out', '縮小')} onClick={() => zoomStep(-1)}><IconMinus /></button>
+        <span className="zoomPct" aria-live="off">{pct}%</span>
+        <button title={L('Zoom in', '拡大')} aria-label={L('Zoom in', '拡大')} onClick={() => zoomStep(1)}><IconPlus /></button>
+        <button title={L('Fit to view', '全体表示')} onClick={fitAndRevert}>{L('Fit', '全体表示')}</button>
       </div>
     </div>
   );

@@ -58,6 +58,10 @@ class Ttf {
     for (const req of ['head', 'hhea', 'hmtx', 'maxp', 'loca', 'glyf', 'cmap']) {
       if (!f.tables.has(req)) return null;
     }
+    // every table must lie inside the file (a cut-off download does not)
+    for (const t of f.tables.values()) {
+      if (t.off + t.len > f.bytes.length) return null;
+    }
     const head = f.tables.get('head')!.off;
     f.upm = dv.getUint16(head + 18);
     f.indexToLocFormat = dv.getInt16(head + 50);
@@ -235,9 +239,15 @@ export class SubsetFont {
 
   private constructor(private font: Ttf) {}
 
+  // null when the data is not a usable glyf-outline TrueType font — including
+  // a truncated file, whose table offsets would otherwise read out of bounds
   static parse(buf: ArrayBuffer): SubsetFont | null {
-    const font = Ttf.parse(buf);
-    return font ? new SubsetFont(font) : null;
+    try {
+      const font = Ttf.parse(buf);
+      return font ? new SubsetFont(font) : null;
+    } catch {
+      return null;
+    }
   }
 
   get used(): boolean { return this.newToOld.length > 1; }

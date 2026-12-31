@@ -1,5 +1,8 @@
 import type { MetadataRoute } from 'next';
 
+// Written once at build time: the app is a static export (next.config.mjs).
+export const dynamic = 'force-static';
+
 export default function manifest(): MetadataRoute.Manifest {
   return {
     name: 'Preflight Pro — print data check & proofing',

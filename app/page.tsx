@@ -3,13 +3,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
 import type { AnalysisResult, Finding, MarkerKind, Settings } from '@/lib/types';
-import { DEFAULT_SETTINGS, MM_PER_PT, pageRenderScale } from '@/lib/types';
-import { PAPER_PRESETS, paperSizeMm } from '@/lib/presets';
+import { DEFAULT_SETTINGS, MAX_FILE_BYTES, MM_PER_PT, designScale, pageRenderScale, sanitizeSettings } from '@/lib/types';
+import { PAPER_PRESETS, paperSizeMm, presetLabel } from '@/lib/presets';
 import type { PrecheckInfo } from '@/lib/estimateSize';
 import ResultsPanel, { worstSeverity } from '@/components/ResultsPanel';
 import Preview2D, { type Preview2DHandle } from '@/components/Preview2D';
-import { MARKER_STYLE, renderOverlays, applyWhiteOverprintSim } from '@/lib/overlay';
+import { MARKER_STYLE, markerLabel, renderOverlays, applyWhiteOverprintSim } from '@/lib/overlay';
 import SettingsForm from '@/components/SettingsForm';
+import LangToggle from '@/components/LangToggle';
+import {
+  L, lt, tx, detectLocale, errorText, getLocale, setLocale, storeLocale,
+  type Locale, type LText,
+} from '@/lib/i18n';
+import { IconCheck, IconNotEqual, IconWarn, IconX } from '@/components/Icons';
 import type { ViewCommand, Zoom3DApi, PaperFinish, FoldMode } from '@/components/Preview3D';
 
 const Preview3D = dynamic(() => import('@/components/Preview3D'), { ssr: false });
@@ -17,9 +23,16 @@ const Preview3D = dynamic(() => import('@/components/Preview3D'), { ssr: false }
 // upload → confirm (settings review) → analyzing → result
 type Phase = 'upload' | 'confirm' | 'analyzing' | 'result' | 'error';
 
-const FORMAT_LABELS: Record<string, string> = {
-  pdf: 'PDF', ai: 'Illustrator (PDF-compatible)', jpg: 'JPEG', jpeg: 'JPEG', png: 'PNG',
+const FORMAT_LABELS: Record<string, string | LText> = {
+  pdf: 'PDF', ai: lt('Illustrator (PDF-compatible)', 'Illustrator (PDF互換)'), jpg: 'JPEG', jpeg: 'JPEG', png: 'PNG',
 };
+// format name for a file, from its extension
+function formatLabel(fileName: string): string {
+  const ext = fileName.split('.').pop()?.toLowerCase() ?? '';
+  return Object.prototype.hasOwnProperty.call(FORMAT_LABELS, ext)
+    ? tx(FORMAT_LABELS[ext])
+    : L('Unknown format', '不明な形式');
+}
 
 // Check settings persist across sessions (incl. custom size).
 const SETTINGS_KEY = 'preflight-pro:settings:v1';
@@ -102,18 +115,26 @@ const TEX_TARGET = 2600;
 const ssFactor = (w: number, h: number) =>
   Math.min(3, Math.max(1, TEX_TARGET / Math.max(w, h)));
 
+// `into`: a canvas from an earlier call to draw into again. Toggling an overlay
+// then repaints two existing ~2600px canvases instead of allocating new ones
+// (and new GPU textures) every time.
 function compositedFullPage(
   result: AnalysisResult, settings: Settings, pageIdx: number,
   opts: { showTac: boolean; showGuides: boolean; showDims: boolean; showBleed: boolean; markerKind: MarkerKind | null; simWhiteOp: boolean },
+  into?: HTMLCanvasElement | null,
 ): { canvas: HTMLCanvasElement; wMm: number; hMm: number } | null {
   const src = result.previews[pageIdx];
   const geom = result.pages[pageIdx];
   if (!src || !geom) return null;
   const k = ssFactor(src.width, src.height);
-  const out = document.createElement('canvas');
-  out.width = Math.round(src.width * k);
-  out.height = Math.round(src.height * k);
+  const out = into ?? document.createElement('canvas');
+  const W = Math.round(src.width * k), H = Math.round(src.height * k);
+  if (out.width !== W) out.width = W;
+  if (out.height !== H) out.height = H;
   const ctx = out.getContext('2d')!;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+  ctx.clearRect(0, 0, W, H);
   ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(src, 0, 0, out.width, out.height);
   const { simWhiteOp, ...overlayOpts } = opts;
@@ -133,14 +154,56 @@ function compositedFullPage(
 }
 
 export default function Home() {
+  // ---- language ----
+  // After a page load the first render is English, so it matches the exported
+  // HTML (getLocale() is 'en' until something sets it; on a client-side
+  // navigation it is already the language in use). The visitor's language is
+  // applied right after mount. The module state in lib/i18n.ts is set on every
+  // render, before any L() below, so it always matches the React state.
+  const [locale, setLocaleState] = useState<Locale>(getLocale);
+  setLocale(locale);
+
   const [phase, setPhase] = useState<Phase>('upload');
   const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
   const [progress, setProgress] = useState('');
   const [result, setResult] = useState<AnalysisResult | null>(null);
-  const [errorMsg, setErrorMsg] = useState('');
+  const resultRef = useRef<AnalysisResult | null>(null); // latest result, for callbacks
+  resultRef.current = result;
+  const [errorMsg, setErrorMsg] = useState<LText | null>(null); // both languages: follows a switch
   const [drag, setDrag] = useState(false);
   const fileRef = useRef<File | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const preReqRef = useRef(0);                       // latest pre-check request (older ones are ignored)
+  const analyzedFileRef = useRef<File | null>(null); // file behind the current result
+  const analyzedSettingsRef = useRef<Settings>(DEFAULT_SETTINGS); // settings that result was judged with
+  useEffect(() => {
+    const l = detectLocale();
+    if (l !== locale) setLocaleState(l);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  useEffect(() => {
+    const root = document.documentElement;
+    root.lang = locale;
+    // The inline script in app/layout.tsx hid the page for a Japanese visitor:
+    // show it once it is in the language it was hidden for (not on the English
+    // first render, or that would flash for a frame).
+    if (locale === detectLocale()) root.classList.remove('i18n-pending');
+    // The findings are text in the language they were generated in: re-derive
+    // them from the analysis that is already there.
+    if (!resultRef.current) return;
+    let cancelled = false;
+    void import('@/lib/analyze').then(({ evaluate }) => {
+      if (!cancelled) setResult((r) => (r ? evaluate(r, analyzedSettingsRef.current) : r));
+    });
+    return () => { cancelled = true; };
+  }, [locale]);
+  const switchLocale = useCallback((next: Locale) => {
+    setLocale(next);
+    storeLocale(next);
+    setLocaleState(next); // → the [locale] effect above re-derives the findings
+  }, []);
+  const scCloseRef = useRef<HTMLButtonElement>(null);
+  const scReturnFocus = useRef<HTMLElement | null>(null);
   const disposeRef = useRef<(() => void) | null>(null); // releases the previous PDF's retained doc
   const preview2dRef = useRef<Preview2DHandle>(null);
   const preview3dApiRef = useRef<Zoom3DApi | null>(null);
@@ -151,6 +214,7 @@ export default function Home() {
   const scTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const openShortcuts = useCallback(() => {
     if (scTimer.current) clearTimeout(scTimer.current);
+    scReturnFocus.current = document.activeElement as HTMLElement | null;
     setScMounted(true);
     requestAnimationFrame(() => setScOpen(true)); // next frame → enter transition
   }, []);
@@ -158,7 +222,11 @@ export default function Home() {
     setScOpen(false);
     if (scTimer.current) clearTimeout(scTimer.current);
     scTimer.current = setTimeout(() => setScMounted(false), 300); // unmount after exit
+    scReturnFocus.current?.focus?.();              // back to where the dialog was opened from
+    scReturnFocus.current = null;
   }, []);
+  // modal dialog: focus moves into it when it opens
+  useEffect(() => { if (scMounted) scCloseRef.current?.focus(); }, [scMounted]);
 
   // preview state
   const [tab, setTab] = useState<'3d' | '2d'>('3d');
@@ -183,8 +251,11 @@ export default function Home() {
     disposeRef.current?.();
     disposeRef.current = null;
     fileRef.current = null;
+    analyzedFileRef.current = null;
+    preReqRef.current++;               // drop any pre-check still in flight
     setResult(null);
     setPre(null);
+    setEstimating(false);
     setMarkerKind(null);
     setPhase('upload');
   }, []);
@@ -288,21 +359,46 @@ export default function Home() {
 
   const runAnalysis = useCallback(async (file: File, s: Settings) => {
     fileRef.current = file;
+    // Re-check of the PDF that is already analyzed, with other criteria: the
+    // file's data is unchanged, only the judgement differs — so the findings
+    // are re-derived on the spot instead of parsing and rendering it all again.
+    // (A different ink limit changes the measured ink map itself, so that one
+    // does need the full run.)
+    const prev = resultRef.current;
+    if (prev && prev.kind === 'pdf' && analyzedFileRef.current === file
+        && analyzedSettingsRef.current.tacLimit === s.tacLimit) {
+      const { evaluate } = await import('@/lib/analyze');
+      analyzedSettingsRef.current = s;
+      setMarkerKind(null);
+      setResult(evaluate(prev, s));
+      setPhase('result');
+      return;
+    }
     setPhase('analyzing');
     setMarkerKind(null);
     setSimWhiteOp(false);
-    setProgress('Loading file…');
+    setProgress(L('Loading file…', 'ファイルを読み込んでいます…'));
     try {
       const { analyzeFile } = await import('@/lib/analyze');
       const r = await analyzeFile(file, s, setProgress);
       disposeRef.current?.();            // release the previous file's retained PDF
       disposeRef.current = r.dispose ?? null;
+      // a different file starts from a neutral 3D view: the previous file's
+      // fold / spin does not carry over (a re-check of the same file keeps them)
+      if (analyzedFileRef.current !== file) {
+        setFold('none');
+        setFoldAngle(100);
+        setAutoRotate(false);
+        setShowTac(false);
+      }
+      analyzedFileRef.current = file;
+      analyzedSettingsRef.current = s;
       setResult(r);
       setPageIdx(0);
       setTab('3d');
       setPhase('result');
-    } catch (e: any) {
-      setErrorMsg(e?.message ?? String(e));
+    } catch (e: unknown) {
+      setErrorMsg(errorText(e));
       setPhase('error');
     }
   }, []);
@@ -345,26 +441,42 @@ export default function Home() {
   // Selecting a file moves to the settings-confirmation step; the check only
   // starts when the user explicitly presses Start check. Size estimation
   // (from TrimBox / image DPI) runs in the background for the confirm screen.
-  const onFiles = useCallback((files: FileList | null) => {
-    if (!files || !files[0]) return;
-    fileRef.current = files[0];
+  const onFile = useCallback((f: File | null | undefined) => {
+    if (!f) return;
+    fileRef.current = f;
     setPhase('confirm');
     setPre(null);
+    // Each selection gets a request id. Picking a second file while the first
+    // is still being inspected must not let the first one's (later) answer
+    // overwrite the pre-check shown for the second.
+    const req = ++preReqRef.current;
+    // the pre-check reads the whole file into memory: skip it for a file the
+    // full check will refuse anyway (which then explains the size limit)
+    if (f.size > MAX_FILE_BYTES) { setEstimating(false); return; }
     setEstimating(true);
-    const f = files[0];
     void (async () => {
+      let info: PrecheckInfo | null = null;
       try {
         const buf = new Uint8Array(await f.arrayBuffer());
         // byte scanning runs in a Web Worker so huge files don't freeze the UI
-        const { precheckOffThread } = await import('@/lib/analysisWorker');
-        setPre(await precheckOffThread(buf, settings.bleedMm));
+        // (the worker keeps this scan under the file's key for the full check)
+        const { precheckOffThread, fileKey } = await import('@/lib/analysisWorker');
+        info = await precheckOffThread(buf, settings.bleedMm, fileKey(f));
       } catch {
-        setPre(null);
-      } finally {
-        setEstimating(false);
+        info = null;
       }
+      if (preReqRef.current !== req) return;       // superseded by a newer file
+      setPre(info);
+      setEstimating(false);
     })();
   }, [settings.bleedMm]);
+  // <input type="file">: take the File, then clear the input so choosing the
+  // very same file again still fires a change event
+  const onInputChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0] ?? null;
+    e.target.value = '';
+    onFile(f);
+  }, [onFile]);
 
   const set = <K extends keyof Settings>(k: K, v: Settings[K]) =>
     setSettings((s) => ({ ...s, [k]: v }));
@@ -386,7 +498,9 @@ export default function Home() {
   useEffect(() => {
     try {
       const stored = localStorage.getItem(SETTINGS_KEY);
-      if (stored) setSettings({ ...DEFAULT_SETTINGS, ...JSON.parse(stored) });
+      // stored values are untrusted input (hand-edited, written by an older
+      // version, or by another script on this origin): validate every field
+      if (stored) setSettings(sanitizeSettings(JSON.parse(stored)));
     } catch { /* corrupted storage — keep defaults */ }
   }, []);
   useEffect(() => {
@@ -410,20 +524,23 @@ export default function Home() {
       const dpi = settings.minDpi;
       const wMm = Math.round((pre.image.width / dpi) * 25.4 * 10) / 10;
       const hMm = Math.round((pre.image.height / dpi) * 25.4 * 10) / 10;
+      const px = `${pre.image.width.toLocaleString()}×${pre.image.height.toLocaleString()}px`;
       return {
         wMm, hMm, presetId: null as string | null, landscape: wMm > hMm,
-        sourceLabel: `From ${pre.image.width.toLocaleString()}×${pre.image.height.toLocaleString()}px at the set ${dpi}dpi`,
+        sourceLabel: lt(`From ${px} at the set ${dpi}dpi`, `${px} を必要解像度 ${dpi}dpi で換算`),
         fromDpi: true,
       };
     }
     return null;
   }, [pre, settings.minDpi]);
+  // the paper preset the estimate matched, if any
+  const estPreset = estSize?.presetId ? PAPER_PRESETS.find((p) => p.id === estSize.presetId) : undefined;
 
   // settings the pre-check could infer from the file (size + bleed + dpi)
   const detected = useMemo(() => {
     if (!pre) return null;
     // real size = file size × design scale (1 for full-size data)
-    const sc = settings.scale && settings.scale > 0 ? settings.scale : 1;
+    const sc = designScale(settings);
     const d: Partial<Settings> = {};
     if (estSize) {
       // at reduced scale the file dimensions don't map to a paper preset, so
@@ -444,9 +561,15 @@ export default function Home() {
     return Object.keys(d).length ? d : null;
   }, [pre, estSize, settings.scale]);
 
+  // bleed measured in the file, converted to real size (× design scale) so it
+  // is compared with the required bleed in the same units as the full check
+  const preBleedMm = pre?.kind === 'pdf' && pre.hasTrimBox && pre.bleedMm !== null
+    ? Math.round(pre.bleedMm * designScale(settings) * 10) / 10
+    : null;
+
   const sizeMatchesSettings = useMemo(() => {
     if (!estSize) return false;
-    const sc = settings.scale && settings.scale > 0 ? settings.scale : 1;
+    const sc = designScale(settings);
     const cur = paperSizeMm(settings.paperId, settings.customWmm, settings.customHmm, settings.landscape);
     return Math.abs(cur.wMm - estSize.wMm * sc) <= 0.6 && Math.abs(cur.hMm - estSize.hMm * sc) <= 0.6;
   }, [estSize, settings]);
@@ -462,7 +585,7 @@ export default function Home() {
 
   const applyDetected = useCallback(() => {
     if (!detected) return;
-    setSettings((s) => ({ ...s, ...detected }));
+    setSettings((s) => sanitizeSettings({ ...s, ...detected }));
     // remount the settings form so sticky "Custom…" selections reset and the
     // applied values show as their matching presets
     setSettingsFormKey((k) => k + 1);
@@ -489,27 +612,45 @@ export default function Home() {
     () => ({ showTac, showGuides, showDims, showBleed, markerKind, simWhiteOp }),
     [showTac, showGuides, showDims, showBleed, markerKind, simWhiteOp],
   );
+  // The composited front / back pages are drawn into two long-lived canvases
+  // (see compositedFullPage); `rev` tells the 3D view their pixels changed.
+  const frontSlot = useRef<HTMLCanvasElement | null>(null);
+  const backSlot = useRef<HTMLCanvasElement | null>(null);
+  const texRev = useRef(0);
   const paper3d = useMemo(() => {
     if (!result) return null;
-    return overlaysOn
-      ? compositedFullPage(result, settings, pageIdx, overlayOpts)
-      : croppedToTrim(result, pageIdx);
-  }, [result, pageIdx, overlaysOn, overlayOpts, settings]);
+    if (!overlaysOn) return croppedToTrim(result, pageIdx);
+    const p = compositedFullPage(result, settings, pageIdx, overlayOpts, frontSlot.current);
+    if (p) frontSlot.current = p.canvas;
+    return p;
+    // locale: the overlay text baked into the texture is in the active language
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [result, pageIdx, overlaysOn, overlayOpts, settings, locale]);
   // the page shown on the back face of the 3D sheet (front/back are paired)
   const backPageIdx = useMemo(() => {
     if (!result || result.pageCount < 2) return null;
     const other = pageIdx === 0 ? 1 : pageIdx + (pageIdx % 2 === 0 ? 1 : -1);
-    return other >= 0 && other < result.previews.length ? other : null;
+    // every page of a PDF is reachable (rendered on demand below), not just
+    // the ones inside the initially rendered window
+    const reachable = result.ensurePage ? result.pageCount : result.previews.length;
+    return other >= 0 && other < reachable ? other : null;
   }, [result, pageIdx]);
   const back3d = useMemo(() => {
     if (!result || backPageIdx === null) return null;
-    if (overlaysOn) return compositedFullPage(result, settings, backPageIdx, overlayOpts)?.canvas ?? null;
-    return croppedToTrim(result, backPageIdx)?.canvas ?? null;
-  }, [result, backPageIdx, overlaysOn, overlayOpts, settings]);
+    if (!overlaysOn) return croppedToTrim(result, backPageIdx)?.canvas ?? null;
+    const p = compositedFullPage(result, settings, backPageIdx, overlayOpts, backSlot.current);
+    if (p) backSlot.current = p.canvas;
+    return p?.canvas ?? null;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [result, backPageIdx, overlaysOn, overlayOpts, settings, locale]);
+  // a new number whenever either face was (re)drawn
+  const rev3d = useMemo(() => ++texRev.current, [paper3d, back3d]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // On-demand page rendering (PDF, pages beyond the initially analyzed window):
-  // when the shown page (or its 3D back face) has no preview yet, render it,
-  // then re-issue the result reference so the previews propagate.
+  // when the shown page (or its 3D back face) has no preview yet, render it.
+  // Rendering also measures that page's images and ink, so the findings and
+  // markers are re-derived — a problem on page 20 must change the verdict, not
+  // only appear on the preview.
   useEffect(() => {
     if (phase !== 'result' || !result?.ensurePage) return;
     const need = [pageIdx, backPageIdx].filter(
@@ -520,10 +661,13 @@ export default function Home() {
     setPageLoading(true);
     void (async () => {
       const rendered = await Promise.all(need.map((i) => result.ensurePage!(i)));
+      const { evaluate } = await import('@/lib/analyze');
       if (cancelled) return;
       setPageLoading(false);
       // only re-render on success — a failed page would otherwise loop forever
-      if (rendered.some(Boolean)) setResult((r) => (r ? { ...r } : r));
+      if (rendered.some(Boolean)) {
+        setResult((r) => (r ? evaluate(r, analyzedSettingsRef.current) : r));
+      }
     })();
     return () => { cancelled = true; };
   }, [phase, result, pageIdx, backPageIdx]);
@@ -546,67 +690,82 @@ export default function Home() {
   return (
     <>
       <header className="header">
-        <button className="logo" onClick={goHome} title="Back to top" aria-label="Back to top">
+        <button className="logo" onClick={goHome} title={L('Back to top', 'トップに戻る')} aria-label={L('Back to top', 'トップに戻る')}>
           {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img className="logoImg" src="/logo.png" alt="Preflight Pro logo" width={20} height={20} />
+          <img className="logoImg" src="/logo.png" alt={L('Preflight Pro logo', 'Preflight Pro のロゴ')} width={20} height={20} />
           <span className="mark">Preflight Pro</span>
         </button>
-        <button
-          className="themeToggle"
-          onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-          title="Toggle light / dark mode"
-          aria-label="Toggle light / dark mode"
-        >
-          <span className="themeIcon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6"
-              strokeLinecap="round" strokeLinejoin="round">
-              <circle cx="12" cy="12" r="4" />
-              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
-            </svg>
-          </span>
-        </button>
+        <div className="headerActions">
+          <LangToggle locale={locale} onSwitch={switchLocale} />
+          <button
+            className="themeToggle"
+            onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+            title={L('Toggle light / dark mode', 'ライト / ダークモードを切り替える')}
+            aria-label={L('Toggle light / dark mode', 'ライト / ダークモードを切り替える')}
+          >
+            <span className="themeIcon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6"
+                strokeLinecap="round" strokeLinejoin="round">
+                <circle cx="12" cy="12" r="4" />
+                <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+              </svg>
+            </span>
+          </button>
+        </div>
       </header>
 
       {phase === 'upload' && (
         <div className="uploadWrap single">
           <div className="card">
-            <div className="cardHead">Upload print data</div>
+            <div className="cardHead">{L('Upload print data', '入稿データをアップロード')}</div>
             <div className="cardBody">
               <div
                 className={`dropzone ${drag ? 'drag' : ''}`}
                 onDragOver={(e) => { e.preventDefault(); setDrag(true); }}
-                onDragLeave={() => setDrag(false)}
-                onDrop={(e) => { e.preventDefault(); setDrag(false); onFiles(e.dataTransfer.files); }}
+                onDragLeave={(e) => {
+                  // moving onto a child fires dragleave too — only leaving the
+                  // drop zone itself ends the highlight
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDrag(false);
+                }}
+                onDrop={(e) => { e.preventDefault(); setDrag(false); onFile(e.dataTransfer.files?.[0]); }}
               >
                 <svg className="dropIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                   strokeWidth="0.85" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                   <path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7z" />
                   <path d="M14 2v5h5" />
                 </svg>
-                <div className="big">Drag &amp; drop a file</div>
-                <div>or</div>
+                <div className="big">{L('Drag & drop a file', 'ファイルをドラッグ&ドロップ')}</div>
+                <div>{L('or', 'または')}</div>
                 <button className="btn" onClick={() => inputRef.current?.click()}>
-                  Choose file
+                  {L('Choose file', 'ファイルを選択')}
                 </button>
                 <input
                   ref={inputRef}
                   type="file"
                   accept=".pdf,.ai,.jpg,.jpeg,.png"
-                  style={{ display: 'none' }}
-                  onChange={(e) => onFiles(e.target.files)}
+                  hidden
+                  aria-label={L('Choose a file to check', 'チェックするファイルを選択')}
+                  onChange={onInputChange}
                 />
                 <div className="formats">
+                  {locale === 'ja' ? (<>
+                    対応形式: PDF / Illustrator (.ai、PDF互換で保存) / JPEG / PNG<br />解析はすべてブラウザ内で実行され、ファイルがサーバーにアップロードされることはありません。<br />ファイルを選択すると、次の画面でチェック設定 (サイズ、塗り足し、インキ量など) を確認できます。
+                  </>) : (<>
                   Supported: PDF / Illustrator (.ai, saved PDF-compatible) / JPEG / PNG<br />
                   All analysis runs in your browser — your files are never uploaded to a server.<br />
                   After selecting a file, you can review the check settings (size, bleed, ink, etc.) on the next screen.
+                  </>)}
                 </div>
               </div>
             </div>
           </div>
 
           <section className="landing">
-            <h1>Print data preflight &amp; proofing in your browser</h1>
+            <h1>{L('Print data preflight & proofing in your browser', 'ブラウザで完結する入稿データのプリフライトと校正')}</h1>
             <p>
+              {locale === 'ja' ? (<>
+                <strong>Preflight Pro</strong> は、ブラウザだけで動作する無料の入稿データ用プリフライト・校正ツールです。印刷所に入稿する前に、PDF、Adobe Illustrator (.ai)、JPEG、PNG をドロップすると、詳しいチェック結果がすぐに表示されます。登録は不要で、ファイルはどこにもアップロードされません。解析はすべてブラウザ内で行われるため、入稿データがお使いのコンピューターの外に出ることはありません。パンフレットを制作するデザイナーの方にも、フォトブックを作る写真家の方にも、名刺やチラシを印刷する事業者の方にも、ブラウザでのプリフライトと校正は、費用のかかる刷り直しにつながる問題を事前に見つけるのに役立ちます。
+              </>) : (<>
               <strong>Preflight Pro</strong> is a free tool for print data preflight and proofing that runs
               entirely in your browser. Before you submit artwork to a print shop, drop in a PDF, Adobe
               Illustrator (.ai), JPEG or PNG and get an instant, detailed report. There is no sign-up and
@@ -615,40 +774,52 @@ export default function Home() {
               building a photo book, or a small business printing business cards and flyers, doing your
               preflight and proofing in the browser helps you catch problems before they turn into a
               costly reprint.
+              </>)}
             </p>
 
-            <nav className="landingNav" aria-label="On this page">
-              <a href="#checks">What it checks</a>
-              <a href="#how">How it works</a>
-              <a href="#formats">File types</a>
-              <a href="#why">Why preflight</a>
-              <a href="#glossary">Print glossary</a>
-              <a href="#privacy">Privacy</a>
-              <a href="#faq">FAQ</a>
+            <nav className="landingNav" aria-label={L('On this page', 'このページの内容')}>
+              <a href="#checks">{L('What it checks', 'チェック項目')}</a>
+              <a href="#how">{L('How it works', '使い方')}</a>
+              <a href="#formats">{L('File types', '対応ファイル')}</a>
+              <a href="#why">{L('Why preflight', 'プリフライトの必要性')}</a>
+              <a href="#glossary">{L('Print glossary', '印刷用語集')}</a>
+              <a href="#privacy">{L('Privacy', 'プライバシー')}</a>
+              <a href="#faq">{L('FAQ', 'よくある質問')}</a>
             </nav>
 
-            <h2 id="checks">What Preflight Pro checks</h2>
+            <h2 id="checks">{L('What Preflight Pro checks', 'Preflight Pro のチェック項目')}</h2>
             <p>
+              {locale === 'ja' ? (<>
+                Preflight Pro は、プリプレスのオペレーターが行うのと同じ基本的なチェックを実行し、問題のある箇所を3Dの紙面プレビューと拡大できる2D校正で正確に示します。各指摘にはわかりやすい説明が付き、可能な場合は該当するオブジェクトを矢印で示すので、校正をすばやく確実に進められます。
+              </>) : (<>
               Preflight Pro runs the same core checks a prepress operator would, and shows exactly where each
               problem is on a 3D paper preview and a zoomable 2D proof. Every finding comes with a
               plain-language explanation and, where possible, an arrow that points to the affected object
               so proofing is fast and unambiguous:
+              </>)}
             </p>
             <ul className="landingList">
-              <li><strong>Color mode</strong> — detects RGB objects that should be CMYK, plus spot colors and ICC profiles that may shift on press.</li>
-              <li><strong>Total ink coverage (TAC)</strong> — flags colors that exceed your ink limit and 4-color / rich blacks that can smear or set off.</li>
-              <li><strong>Bleed &amp; trim size</strong> — verifies the finished size and that enough bleed is present so no white edges appear after cutting.</li>
-              <li><strong>Overprint</strong> — finds overprint and white-overprint (knockout) that looks fine on screen but can vanish in print.</li>
-              <li><strong>Fonts</strong> — checks that every font is embedded or converted to outlines so text is not substituted at the shop.</li>
-              <li><strong>Image resolution</strong> — calculates the effective DPI of placed images against your required resolution to avoid blurry output.</li>
+              <li><strong>{L('Color mode', 'カラーモード')}</strong>{L(' — detects RGB objects that should be CMYK, plus spot colors and ICC profiles that may shift on press.', ' — CMYK にすべき RGB オブジェクトのほか、印刷で色が変わるおそれのある特色や ICC プロファイルを検出します。')}</li>
+              <li><strong>{L('Total ink coverage (TAC)', '総インキ量 (TAC)')}</strong>{L(' — flags colors that exceed your ink limit and 4-color / rich blacks that can smear or set off.', ' — インキ上限を超える色や、にじみや裏移りの原因になる4色ベタ、リッチブラックを検出します。')}</li>
+              <li><strong>{L('Bleed & trim size', '塗り足しと仕上がりサイズ')}</strong>{L(' — verifies the finished size and that enough bleed is present so no white edges appear after cutting.', ' — 仕上がりサイズと、断裁後に白フチが出ないだけの塗り足しがあるかを確認します。')}</li>
+              <li><strong>{L('Overprint', 'オーバープリント')}</strong>{L(' — finds overprint and white-overprint (knockout) that looks fine on screen but can vanish in print.', ' — 画面では問題なく見えても印刷で消えることのある、オーバープリントと白ノセを検出します。')}</li>
+              <li><strong>{L('Fonts', 'フォント')}</strong>{L(' — checks that every font is embedded or converted to outlines so text is not substituted at the shop.', ' — 印刷所で別のフォントに置き換わらないよう、すべてのフォントが埋め込みまたはアウトライン化されているかを確認します。')}</li>
+              <li><strong>{L('Image resolution', '画像解像度')}</strong>{L(' — calculates the effective DPI of placed images against your required resolution to avoid blurry output.', ' — 配置画像の実効解像度を算出して必要解像度と比較し、ぼやけた仕上がりを防ぎます。')}</li>
             </ul>
             <p>
+              {locale === 'ja' ? (<>
+                用語がわからないときは、<a href="#glossary">印刷用語集</a>で塗り足し、仕上がりサイズ、TAC、オーバープリント、実効解像度の簡単な説明を確認できます。
+              </>) : (<>
               Not sure what a term means? Jump to the <a href="#glossary">print glossary</a> for short
               definitions of bleed, trim, TAC, overprint and effective resolution.
+              </>)}
             </p>
 
-            <h2 id="how">How preflight and proofing works</h2>
+            <h2 id="how">{L('How preflight and proofing works', 'プリフライトと校正の流れ')}</h2>
             <p>
+              {locale === 'ja' ? (<>
+                校正は3つのステップで完了します。まず、ファイルを選択するか、上のアップロード欄にドラッグします。ファイルはすぐに読み込まれ、簡易的な事前チェックが実行されます。次に、チェック設定 (仕上がりサイズ、塗り足し、インキ上限、必要解像度) を確認します。仕上がりサイズと塗り足しはファイルから推定でき、設定は次回のために保存されます。最後に「チェック」を押すと本チェックが実行され、結果が表示されます。3Dの紙面プレビューは回転や表裏の反転ができ、どちらのプレビューも拡大と全体表示に対応しています。ガイド、寸法、塗り足し、インキ量のオーバーレイも切り替えられます。すべてブラウザ内で計算されるため結果は数秒で表示され、設定を変えて<a href="#checks">チェック</a>を何度でもやり直せます。
+              </>) : (<>
               Getting a proof takes three quick steps. First, choose a file or drag it onto the uploader
               above — the tool reads it immediately and runs a fast pre-check. Second, confirm the check
               settings: finished size, bleed, ink limit and required resolution. Preflight Pro can estimate
@@ -658,10 +829,14 @@ export default function Home() {
               guides, dimensions, bleed and an ink-coverage overlay. Because everything is computed in your browser, the
               report appears in seconds and you can re-run the <a href="#checks">checks</a> with different
               settings as many times as you like.
+              </>)}
             </p>
 
-            <h2 id="formats">Supported file types</h2>
+            <h2 id="formats">{L('Supported file types', '対応ファイル形式')}</h2>
             <p>
+              {locale === 'ja' ? (<>
+                Preflight Pro は、入稿でよく使われる形式に対応しています。対応形式は <strong>PDF</strong>、PDF互換で保存した Adobe <strong>Illustrator (.ai)</strong>、<strong>JPEG</strong>、<strong>PNG</strong> です。PDF や Illustrator などのベクターファイルはオブジェクト単位で検査するため、正確な CMYK 値、オーバープリント設定、フォントをファイルから直接読み取ります。JPEG や PNG などのラスターファイルは、カラーモード、透明部分、指定した印刷サイズに対してピクセル数が十分かどうかをチェックします。色を厳密に管理したい場合は CMYK の PDF/X で書き出すことをおすすめしますが、通常の書き出しデータでも十分にチェックできます。
+              </>) : (<>
               Preflight Pro accepts the formats most commonly used for print submission: <strong>PDF</strong>,
               Adobe <strong>Illustrator (.ai)</strong> saved as PDF-compatible, <strong>JPEG</strong> and
               <strong> PNG</strong>. Vector files such as PDF and Illustrator are inspected object by object,
@@ -669,10 +844,14 @@ export default function Home() {
               files such as JPEG and PNG are checked for color mode, transparency and whether their pixel
               size is high enough for the chosen print size. For the strictest color control, exporting a
               CMYK PDF/X file is recommended, but the tool works well with everyday exports too.
+              </>)}
             </p>
 
-            <h2 id="why">Why preflight before you print?</h2>
+            <h2 id="why">{L('Why preflight before you print?', '印刷前にプリフライトが必要な理由')}</h2>
             <p>
+              {locale === 'ja' ? (<>
+                刷り直しや想定外の追加料金の多くは、RGB のままのデータ、4色で作られた黒文字、塗り足しの不足、未埋め込みのフォント、低解像度の画像といった、事前に防げるいくつかの問題が原因です。プリフライトと校正の段階で見つけておけば、時間と費用、そして印刷所との煩わしいやり取りを減らせます。商業印刷では、版を作った後にミスを「取り消す」ことはできません。事前の数分のチェックが、もっとも安上がりな保険になります。Preflight Pro はわかりやすいレポートを表示し、問題の位置をプレビュー上で示すので、<a href="#formats">入稿データ</a>を確実に修正してから入稿できます。
+              </>) : (<>
               Most reprints and unexpected charges come from a handful of avoidable issues: artwork left in
               RGB, black text built from four inks, missing bleed, non-embedded fonts, or low-resolution
               images. Catching these during preflight and proofing saves time, money and a frustrating
@@ -680,45 +859,54 @@ export default function Home() {
               made, so a few minutes of checking up front is the cheapest insurance you can buy. Preflight Pro
               gives you a clear report and pinpoints each issue on the preview so you can fix it with
               confidence before you submit your <a href="#formats">print data</a>.
+              </>)}
             </p>
 
-            <h2 id="glossary">Print glossary</h2>
+            <h2 id="glossary">{L('Print glossary', '印刷用語集')}</h2>
             <ul className="landingList">
-              <li><strong>Bleed</strong> — extra artwork (usually 3&nbsp;mm) extending past the trim so no white edge shows after cutting.</li>
-              <li><strong>Trim</strong> — the final cut line; the finished size of the printed piece.</li>
-              <li><strong>Safe area</strong> — a margin inside the trim where important text and logos should stay.</li>
-              <li><strong>TAC / total ink coverage</strong> — the sum of C, M, Y and K percentages; too high and ink will not dry.</li>
-              <li><strong>Overprint</strong> — printing one ink on top of another instead of knocking it out; white overprint can disappear.</li>
-              <li><strong>Rich black</strong> — black mixed from several inks for a deeper tone; risky for small text.</li>
-              <li><strong>Effective resolution (DPI)</strong> — an image’s real resolution at its placed size, which drops as you scale it up.</li>
-              <li><strong>CMYK vs RGB</strong> — presses print in CMYK, so RGB artwork is converted and vivid colors can look duller.</li>
+              <li><strong>{L('Bleed', '塗り足し')}</strong>{L(' — extra artwork (usually 3\u00a0mm) extending past the trim so no white edge shows after cutting.', ' — 断裁後に白フチが出ないよう、仕上がり線の外側まで伸ばしておく絵柄 (通常は3mm)。')}</li>
+              <li><strong>{L('Trim', '仕上がりサイズ')}</strong>{L(' — the final cut line; the finished size of the printed piece.', ' — 断裁後の印刷物の最終的なサイズ。断裁する位置が仕上がり線です。')}</li>
+              <li><strong>{L('Safe area', '文字安全域')}</strong>{L(' — a margin inside the trim where important text and logos should stay.', ' — 仕上がり線の内側に設ける余白。重要な文字やロゴはこの内側に収めます。')}</li>
+              <li><strong>{L('TAC / total ink coverage', '総インキ量 (TAC)')}</strong>{L(' — the sum of C, M, Y and K percentages; too high and ink will not dry.', ' — C、M、Y、K の網点%の合計。高すぎるとインキが乾きにくくなります。')}</li>
+              <li><strong>{L('Overprint', 'オーバープリント')}</strong>{L(' — printing one ink on top of another instead of knocking it out; white overprint can disappear.', ' — 下の色を抜かずに、インキを重ねて刷ること。白のオーバープリント (白ノセ) は印刷で消えることがあります。')}</li>
+              <li><strong>{L('Rich black', 'リッチブラック')}</strong>{L(' — black mixed from several inks for a deeper tone; risky for small text.', ' — 複数のインキを掛け合わせた深みのある黒。小さな文字には不向きです。')}</li>
+              <li><strong>{L('Effective resolution (DPI)', '実効解像度 (dpi)')}</strong>{L(' — an image’s real resolution at its placed size, which drops as you scale it up.', ' — 配置サイズでの画像の実際の解像度。拡大するほど低くなります。')}</li>
+              <li><strong>{L('CMYK vs RGB', 'CMYK と RGB')}</strong>{L(' — presses print in CMYK, so RGB artwork is converted and vivid colors can look duller.', ' — 印刷は CMYK で行うため、RGB のデータは変換され、鮮やかな色がくすんで見えることがあります。')}</li>
             </ul>
 
-            <h2 id="privacy">Private by design</h2>
+            <h2 id="privacy">{L('Private by design', 'プライバシーを前提とした設計')}</h2>
             <p>
+              {locale === 'ja' ? (<>
+                Preflight Pro は完全にクライアントサイドで動作します。PDF、Illustrator、JPEG、PNG のファイルはすべてブラウザ内で処理され、サーバーに送信されることはないため、機密性の高いデータも安全に扱えます。無料で利用でき、アカウントは不要です。ページを一度読み込めば、接続が不安定な環境でも動作します。
+              </>) : (<>
               Preflight Pro is fully client-side. Your PDF, Illustrator, JPEG and PNG files are processed
               entirely in your browser and are never sent to a server, which keeps confidential artwork
               safe. It is free to use, requires no account, and works even without a stable connection once
               the page has loaded.
+              </>)}
             </p>
 
-            <h2 id="faq">Frequently asked questions</h2>
-            <h3>Is Preflight Pro free?</h3>
-            <p>Yes. Preflight Pro is completely free and does not require an account.</p>
-            <h3>Are my files uploaded anywhere?</h3>
-            <p>No. All preflight and proofing happens locally in your browser; nothing is sent to a server. See <a href="#privacy">privacy</a>.</p>
-            <h3>Does it replace the print shop’s own check?</h3>
-            <p>No. It is a pre-submission self-check to catch common issues early; the shop still performs its official inspection.</p>
-            <h3>Which files can I check?</h3>
-            <p>PDF, Adobe Illustrator (.ai), JPEG and PNG — see <a href="#formats">supported file types</a>.</p>
+            <h2 id="faq">{L('Frequently asked questions', 'よくある質問')}</h2>
+            <h3>{L('Is Preflight Pro free?', 'Preflight Pro は無料ですか？')}</h3>
+            <p>{L('Yes. Preflight Pro is completely free and does not require an account.', 'はい。Preflight Pro は完全に無料で、アカウントも不要です。')}</p>
+            <h3>{L('Are my files uploaded anywhere?', 'ファイルはどこかにアップロードされますか？')}</h3>
+            <p>{locale === 'ja'
+              ? <>いいえ。プリフライトと校正はすべてブラウザ内で行われ、サーバーには何も送信されません。詳しくは<a href="#privacy">プライバシー</a>をご覧ください。</>
+              : <>No. All preflight and proofing happens locally in your browser; nothing is sent to a server. See <a href="#privacy">privacy</a>.</>}</p>
+            <h3>{L('Does it replace the print shop’s own check?', '印刷所のデータチェックの代わりになりますか？')}</h3>
+            <p>{L('No. It is a pre-submission self-check to catch common issues early; the shop still performs its official inspection.', 'いいえ。よくある問題を早めに見つけるための、入稿前のセルフチェックです。正式なデータチェックは印刷所が行います。')}</p>
+            <h3>{L('Which files can I check?', 'どのファイルをチェックできますか？')}</h3>
+            <p>{locale === 'ja'
+              ? <>PDF、Adobe Illustrator (.ai)、JPEG、PNG です。詳しくは<a href="#formats">対応ファイル形式</a>をご覧ください。</>
+              : <>PDF, Adobe Illustrator (.ai), JPEG and PNG — see <a href="#formats">supported file types</a>.</>}</p>
 
             <p className="landingLinks">
               <span>
-                Created by{' '}
+                {L('Created by', '制作:')}{' '}
                 <a href="https://fxx.huruike.com" target="_blank" rel="noopener noreferrer">Daishin Sakuma</a>
               </span>
               <span aria-hidden="true">·</span>
-              <span>Share:</span>
+              <span>{L('Share:', '共有:')}</span>
               <a href="https://twitter.com/intent/tweet?url=https%3A%2F%2Fpreflight-pro.vercel.app&text=Preflight%20Pro%20%E2%80%94%20check%20your%20print%20data%20in%20the%20browser"
                 target="_blank" rel="noopener noreferrer">X</a>
               <a href="https://www.facebook.com/sharer/sharer.php?u=https%3A%2F%2Fpreflight-pro.vercel.app"
@@ -726,7 +914,7 @@ export default function Home() {
               <a href="https://www.linkedin.com/sharing/share-offsite/?url=https%3A%2F%2Fpreflight-pro.vercel.app"
                 target="_blank" rel="noopener noreferrer">LinkedIn</a>
               <span aria-hidden="true">·</span>
-              <a href="/licenses">Licenses</a>
+              <a href="/licenses">{L('Licenses', 'ライセンス')}</a>
             </p>
           </section>
         </div>
@@ -735,7 +923,7 @@ export default function Home() {
       {phase === 'confirm' && fileRef.current && (
         <div className="uploadWrap">
             <div className="card">
-              <div className="cardHead">Uploaded file</div>
+              <div className="cardHead">{L('Uploaded file', 'アップロードしたファイル')}</div>
               <div className="cardBody">
                 <div className="fileSummary">
                   <svg className="fileIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
@@ -746,120 +934,122 @@ export default function Home() {
                   <div>
                     <div className="fsName">{fileRef.current.name}</div>
                     <div className="fsMeta">
-                      {FORMAT_LABELS[fileRef.current.name.split('.').pop()?.toLowerCase() ?? ''] ?? 'Unknown format'}
+                      {formatLabel(fileRef.current.name)}
                       {' · '}{(fileRef.current.size / 1024 / 1024).toFixed(2)}MB
                     </div>
                   </div>
-                  <button className="btn ghost small" style={{ marginLeft: 'auto' }}
+                  <button className="btn ghost small pushEnd"
                     onClick={() => inputRef.current?.click()}>
-                    Choose another file
+                    {L('Choose another file', '別のファイルを選択')}
                   </button>
                   <input
                     ref={inputRef}
                     type="file"
                     accept=".pdf,.ai,.jpg,.jpeg,.png"
-                    style={{ display: 'none' }}
-                    onChange={(e) => onFiles(e.target.files)}
+                    hidden
+                    aria-label={L('Choose a file to check', 'チェックするファイルを選択')}
+                    onChange={onInputChange}
                   />
                 </div>
                 <div className="estimateBox">
                   {estimating ? (
-                    <span className="estWait">Inspecting file…</span>
+                    <span className="estWait">{L('Inspecting file…', 'ファイルを確認しています…')}</span>
                   ) : pre ? (
                     <>
-                      <div className="estHead">Detected from the file (pre-check)</div>
+                      <div className="estHead">{L('Detected from the file (pre-check)', 'ファイルから検出した内容 (事前チェック)')}</div>
                       <div className="pcGrid">
-                        <span className="pcLabel">Est. finished size</span>
+                        <span className="pcLabel">{L('Est. finished size', '仕上がり (推定)')}</span>
                         <span className="pcValue">
                           {estSize ? (
                             <>
                               <span className="estValue">
                                 {settings.scale !== 1
-                                  ? `${Math.round(estSize.wMm * settings.scale * 10) / 10}×${Math.round(estSize.hMm * settings.scale * 10) / 10}mm (at 1:${settings.scale})`
+                                  ? `${Math.round(estSize.wMm * settings.scale * 10) / 10}×${Math.round(estSize.hMm * settings.scale * 10) / 10}mm ${L(`(at 1:${settings.scale})`, `(縮尺 1:${settings.scale})`)}`
                                   : estSize.presetId
-                                    ? `${PAPER_PRESETS.find((p) => p.id === estSize.presetId)?.label ?? ''}${estSize.landscape ? ' landscape' : ''}`
-                                    : `${estSize.wMm}×${estSize.hMm}mm (custom)`}
+                                    ? `${estPreset ? presetLabel(estPreset) : ''}${estSize.landscape ? L(' landscape', ' 横') : ''}`
+                                    : `${estSize.wMm}×${estSize.hMm}mm ${L('(custom)', '(カスタム)')}`}
                               </span>
                               {sizeMatchesSettings
-                                ? <span className="estOk">✓ Matches settings</span>
-                                : <span className="pcWarn">≠ current settings</span>}
+                                ? <span className="estOk withIcon"><IconCheck />{L('Matches settings', '設定と一致')}</span>
+                                : <span className="pcWarn withIcon"><IconNotEqual />{L('Differs from current settings', '現在の設定と異なります')}</span>}
                               <span className="pcSub">
-                                {estSize.sourceLabel}
-                                {estSize.fromDpi ? ' — adjust the required resolution to change this' : ''}
-                                {settings.scale !== 1 ? ` · file ${estSize.wMm}×${estSize.hMm}mm × ${settings.scale}` : ''}
+                                {tx(estSize.sourceLabel)}
+                                {estSize.fromDpi ? L(' — adjust the required resolution to change this', ' — 必要解像度を変更すると、この値も変わります') : ''}
+                                {settings.scale !== 1 ? L(` · file ${estSize.wMm}×${estSize.hMm}mm × ${settings.scale}`, ` · ファイル ${estSize.wMm}×${estSize.hMm}mm × ${settings.scale}`) : ''}
                               </span>
                             </>
                           ) : (
-                            <span className="pcDim">Could not estimate (no size or resolution info) — set it in the settings panel</span>
+                            <span className="pcDim">{L('Could not estimate (no size or resolution info) — set it in the settings panel', '推定できませんでした (サイズ・解像度の情報なし) — チェック設定で指定してください')}</span>
                           )}
                         </span>
 
-                        <span className="pcLabel">Bleed</span>
+                        <span className="pcLabel">{L('Bleed', '塗り足し')}</span>
                         <span className="pcValue">
                           {pre.kind === 'pdf' ? (
-                            pre.hasTrimBox && pre.bleedMm !== null ? (
-                              pre.bleedMm >= settings.bleedMm - 0.3
-                                ? <span className="pcOk">~{pre.bleedMm}mm ✓</span>
-                                : pre.bleedMm > 0.3
-                                  ? <span className="pcWarn">~{pre.bleedMm}mm (need {settings.bleedMm}mm) ⚠</span>
-                                  : <span className="pcWarn">None ⚠</span>
-                            ) : <span className="pcDim">No TrimBox — will be judged from size in the full check</span>
-                          ) : <span className="pcDim">Raster file — judged in the full check</span>}
+                            preBleedMm !== null ? (
+                              preBleedMm >= settings.bleedMm - 0.3
+                                ? <span className="pcOk withIcon">{L(`~${preBleedMm}mm`, `約${preBleedMm}mm`)}<IconCheck /></span>
+                                : preBleedMm > 0.3
+                                  ? <span className="pcWarn withIcon">{L(`~${preBleedMm}mm (need ${settings.bleedMm}mm)`, `約${preBleedMm}mm (${settings.bleedMm}mm必要)`)}<IconWarn /></span>
+                                  : <span className="pcWarn withIcon">{L('None', 'なし')}<IconWarn /></span>
+                            ) : <span className="pcDim">{L('No TrimBox — will be judged from size in the full check', 'TrimBox なし — 本チェックでサイズから判定します')}</span>
+                          ) : <span className="pcDim">{L('Raster file — judged in the full check', 'ラスターファイル — 本チェックで判定します')}</span>}
                         </span>
 
-                        <span className="pcLabel">Pages</span>
+                        <span className="pcLabel">{L('Pages', 'ページ数')}</span>
                         <span className="pcValue">{pre.pageCount ?? '—'}</span>
 
-                        <span className="pcLabel">Color</span>
+                        <span className="pcLabel">{L('Color', 'カラー')}</span>
                         <span className="pcValue">
-                          {pre.colorHint === 'cmyk' && <span className="pcOk">CMYK ✓</span>}
-                          {pre.colorHint === 'rgb-mixed' && <span className="pcWarn">Contains RGB ⚠</span>}
-                          {pre.colorHint === 'gray' && 'Grayscale'}
-                          {pre.colorHint === 'unknown' && <span className="pcDim">Undetermined</span>}
+                          {pre.colorHint === 'cmyk' && <span className="pcOk withIcon">CMYK<IconCheck /></span>}
+                          {pre.colorHint === 'rgb-mixed' && <span className="pcWarn withIcon">{L('Contains RGB', 'RGB を含む')}<IconWarn /></span>}
+                          {pre.colorHint === 'gray' && L('Grayscale', 'グレースケール')}
+                          {pre.colorHint === 'unknown' && <span className="pcDim">{L('Undetermined', '判定できません')}</span>}
                         </span>
 
                         {pre.image && (
                           <>
-                            <span className="pcLabel">Image</span>
+                            <span className="pcLabel">{L('Image', '画像')}</span>
                             <span className="pcValue">
                               {pre.image.format.toUpperCase()} · {pre.image.colorSpace} · {pre.image.width}×{pre.image.height}px
-                              {pre.image.dpi ? ` · ${pre.image.dpi}dpi` : ' · no resolution info'}
-                              {pre.image.hasAlpha && <span className="pcWarn"> · has transparency ⚠</span>}
+                              {pre.image.dpi ? ` · ${pre.image.dpi}dpi` : L(' · no resolution info', ' · 解像度情報なし')}
+                              {pre.image.hasAlpha && <span className="pcWarn withIcon">{L(' · has transparency', ' · 透明部分あり')}<IconWarn /></span>}
                             </span>
                           </>
                         )}
 
                         {(pre.encrypted || pre.fontsNotEmbedded > 0 || pre.spotColors > 0) && (
                           <>
-                            <span className="pcLabel">Warnings</span>
-                            <span className="pcValue pcWarn">
+                            <span className="pcLabel">{L('Warnings', '注意')}</span>
+                            <span className="pcValue pcWarn withIcon">
                               {[
-                                pre.encrypted && 'Encrypted',
-                                pre.fontsNotEmbedded > 0 && `${pre.fontsNotEmbedded} unembedded font(s)`,
-                                pre.spotColors > 0 && `${pre.spotColors} spot color(s)`,
-                              ].filter(Boolean).join(' · ')} ⚠
+                                pre.encrypted && L('Encrypted', '暗号化あり'),
+                                pre.fontsNotEmbedded > 0 && L(`${pre.fontsNotEmbedded} unembedded font(s)`, `未埋め込みフォント ${pre.fontsNotEmbedded}件`),
+                                pre.spotColors > 0 && L(`${pre.spotColors} spot color(s)`, `特色 ${pre.spotColors}色`),
+                              ].filter(Boolean).join(' · ')}
+                              <IconWarn />
                             </span>
                           </>
                         )}
                       </div>
                       {detected && !detectedMatchesSettings && (
                         <div className="estApply">
-                          <button className="btn ghost small" onClick={applyDetected}>Use detected settings</button>
+                          <button className="btn ghost small" onClick={applyDetected}>{L('Use detected settings', '検出した設定を使用')}</button>
                           <span className="pcSub">
-                            Applies{' '}
+                            {L('Applies', '適用内容:')}{' '}
                             {[
-                              (detected.paperId !== undefined || detected.customWmm !== undefined) && 'size',
-                              detected.bleedMm !== undefined && `bleed ${detected.bleedMm}mm`,
-                              detected.minDpi !== undefined && `resolution ${detected.minDpi}dpi`,
+                              (detected.paperId !== undefined || detected.customWmm !== undefined) && L('size', 'サイズ'),
+                              detected.bleedMm !== undefined && L(`bleed ${detected.bleedMm}mm`, `塗り足し ${detected.bleedMm}mm`),
+                              detected.minDpi !== undefined && L(`resolution ${detected.minDpi}dpi`, `解像度 ${detected.minDpi}dpi`),
                             ].filter(Boolean).join(' · ')}
                           </span>
                         </div>
                       )}
-                      <div className="estSrc">Pre-check summary only. The full inspection runs after you press Check.</div>
+                      <div className="estSrc">{L('Pre-check summary only. The full inspection runs after you press Check.', '事前チェックの概要です。本チェックは「チェック」を押すと実行されます。')}</div>
                     </>
                   ) : (
                     <span className="estNone">
-                      Could not inspect the file. Set the finished size in the settings panel and start the check.
+                      {L('Could not inspect the file. Set the finished size in the settings panel and start the check.', 'ファイルを確認できませんでした。チェック設定で仕上がりサイズを指定してから、チェックを開始してください。')}
                     </span>
                   )}
                 </div>
@@ -868,26 +1058,30 @@ export default function Home() {
 
           <div className="card">
             <div className="cardHead">
-              Check settings
-              <button className="btn ghost small" style={{ marginLeft: 'auto' }}
-                title="Restore the default check criteria (settings are otherwise remembered between sessions)"
+              {L('Check settings', 'チェック設定')}
+              <button className="btn ghost small pushEnd"
+                title={L('Restore the default check criteria (settings are otherwise remembered between sessions)', 'チェック基準を初期設定に戻します (設定は通常、次回以降も保持されます)')}
                 onClick={resetSettings}>
-                Reset to defaults
+                {L('Reset to defaults', '初期設定に戻す')}
               </button>
             </div>
             <div className="cardBody">
-              <SettingsForm key={settingsFormKey} settings={settings} onChange={set} />
+              <SettingsForm key={settingsFormKey} settings={settings} onChange={set} locale={locale} />
             </div>
           </div>
 
           <div className="confirmBar">
             <p className="confirmHint">
+              {locale === 'ja' ? (<>
+                開始する前に、ファイルとチェック設定 (仕上がりサイズ、塗り足し、インキ上限など) が注文内容と合っていることを確認してください。設定は次回のために保存され、結果画面から変更して再チェックすることもできます。
+              </>) : (<>
               Make sure the file and the check settings (finished size, bleed, ink limit, etc.)
               match your order before starting. Settings are saved for next time and can also be
               changed on the results screen to re-run the check.
+              </>)}
             </p>
             <button className="btn confirmCheck" onClick={() => fileRef.current && runAnalysis(fileRef.current, settings)}>
-              Check
+              {L('Check', 'チェック')}
             </button>
           </div>
         </div>
@@ -895,20 +1089,20 @@ export default function Home() {
 
       {phase === 'analyzing' && (
         <div className="analyzing">
-          <svg className="orbit" viewBox="25 25 50 50" role="status" aria-label="Loading">
+          <svg className="orbit" viewBox="25 25 50 50" role="status" aria-label={L('Loading', '読み込み中')}>
             <circle className="orbitPath" cx="50" cy="50" r="20" fill="none" />
           </svg>
-          <h2>Checking data…</h2>
-          <div className="msg">{progress}</div>
+          <h2>{L('Checking data…', 'データをチェックしています…')}</h2>
+          <div className="msg" role="status" aria-live="polite">{progress}</div>
         </div>
       )}
 
       {phase === 'error' && (
-        <div className="errorBox">
-          <h2>Couldn’t run the check</h2>
-          <p>{errorMsg}</p>
-          <p style={{ marginTop: 18 }}>
-            <button className="btn" onClick={() => setPhase('upload')}>Back to upload</button>
+        <div className="errorBox" role="alert">
+          <h2>{L('Couldn’t run the check', 'チェックを実行できませんでした')}</h2>
+          <p>{tx(errorMsg)}</p>
+          <p className="errorActions">
+            <button className="btn" onClick={() => setPhase('upload')}>{L('Back to upload', 'アップロードに戻る')}</button>
           </p>
         </div>
       )}
@@ -937,19 +1131,19 @@ export default function Home() {
             </span>
             <span className="sbText">
               {summary.errs
-                ? `Problems were found that need fixing`
+                ? L('Problems were found that need fixing', '修正が必要な問題が見つかりました')
                 : summary.warns
-                  ? `Ready to submit, but some items are worth reviewing`
-                  : `All checks passed`}
+                  ? L('Ready to submit, but some items are worth reviewing', '入稿できますが、確認しておきたい項目があります')
+                  : L('All checks passed', 'すべてのチェックに合格しました')}
             </span>
             <span className="chips">
-              {summary.errs > 0 && <span className="chip err"><i />Errors <b>{summary.errs}</b></span>}
-              {summary.warns > 0 && <span className="chip warn"><i />Warnings <b>{summary.warns}</b></span>}
+              {summary.errs > 0 && <span className="chip err"><i />{L('Errors', 'エラー')} <b>{summary.errs}</b></span>}
+              {summary.warns > 0 && <span className="chip warn"><i />{L('Warnings', '注意')} <b>{summary.warns}</b></span>}
               <span className="chip ok"><i />OK <b>{summary.oks}</b></span>
             </span>
             <span className="sbActions">
               <button className="btn ghost small" disabled={exporting} onClick={exportReport}>
-                {exporting ? 'Exporting…' : 'PDF report'}
+                {exporting ? L('Exporting…', '書き出し中…') : L('PDF report', 'PDFレポート')}
               </button>
             </span>
           </div>
@@ -957,22 +1151,32 @@ export default function Home() {
           <div className="previewCol" ref={previewColRef}>
           <div className="card previewCard">
             <div className="previewTabs">
-              {!result.previewUnavailable && <>
-                <button className={tab === '3d' ? 'on' : ''} onClick={() => setTab('3d')}>3D preview</button>
-                <button className={tab === '2d' ? 'on' : ''} onClick={() => setTab('2d')}>2D proof</button>
-              </>}
+              {!result.previewUnavailable && (
+                // Both tabs stay in the Tab order and ← / → are left alone:
+                // the arrow keys turn pages everywhere on this screen, also
+                // right after a tab was clicked.
+                <div className="tabList" role="tablist" aria-label={L('Preview mode', 'プレビューモード')}>
+                  <button id="tab-3d" role="tab" aria-selected={tab === '3d'} aria-controls="previewPanel"
+                    className={tab === '3d' ? 'on' : ''} onClick={() => setTab('3d')}>{L('3D preview', '3Dプレビュー')}</button>
+                  <button id="tab-2d" role="tab" aria-selected={tab === '2d'} aria-controls="previewPanel"
+                    className={tab === '2d' ? 'on' : ''} onClick={() => setTab('2d')}>{L('2D proof', '2D校正')}</button>
+                </div>
+              )}
               <div className="tabInfo">
                 <span className="name" title={result.fileName}>{result.fileName}</span>
                 <span className="meta">
-                  {(result.fileSize / 1024 / 1024).toFixed(2)}MB · {result.pageCount} page{result.pageCount > 1 ? 's' : ''} ·
-                  {result.kind === 'pdf' ? ' PDF' : ` ${result.imageInfo?.format.toUpperCase()} image`}
+                  {(result.fileSize / 1024 / 1024).toFixed(2)}MB · {L(`${result.pageCount} page${result.pageCount > 1 ? 's' : ''}`, `${result.pageCount}ページ`)} ·
+                  {result.kind === 'pdf' ? ' PDF' : L(` ${result.imageInfo?.format.toUpperCase()} image`, ` ${result.imageInfo?.format.toUpperCase()} 画像`)}
                 </span>
                 <button className="tabAction" onClick={() => setPhase('confirm')}>
-                  Change settings
+                  {L('Change settings', '設定を変更')}
                 </button>
               </div>
             </div>
-            <div className="previewStage">
+            <div
+              className="previewStage" id="previewPanel"
+              {...(result.previewUnavailable ? {} : { role: 'tabpanel', 'aria-labelledby': `tab-${tab}` })}
+            >
               {result.previewUnavailable ? (
                 <div className="previewMissing">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5"
@@ -980,14 +1184,15 @@ export default function Home() {
                     <rect x="3" y="3" width="18" height="18" rx="2" />
                     <circle cx="9" cy="9" r="2" /><path d="m21 15-3.5-3.5L11 18" /><path d="m2 2 20 20" />
                   </svg>
-                  <div className="pmTitle">Preview unavailable</div>
-                  <p>{result.previewUnavailable}</p>
+                  <div className="pmTitle">{L('Preview unavailable', 'プレビューを表示できません')}</div>
+                  <p>{tx(result.previewUnavailable)}</p>
                 </div>
               ) : (<>
               {tab === '3d' && paper3d && (
                 <Preview3D
                   front={paper3d.canvas}
                   back={back3d}
+                  rev={rev3d}
                   wMm={paper3d.wMm}
                   hMm={paper3d.hMm}
                   autoRotate={autoRotate}
@@ -998,6 +1203,7 @@ export default function Home() {
                   foldAngle={foldAngle}
                   onFacing={setFacing3d}
                   controlRef={preview3dApiRef}
+                  locale={locale}
                 />
               )}
               {tab === '2d' && result.previews[pageIdx] && (
@@ -1013,10 +1219,11 @@ export default function Home() {
                   markerKind={markerKind}
                   simWhiteOp={simWhiteOp}
                   finished={!overlaysOn}
+                  locale={locale}
                 />
               )}
               {pageLoading && !result.previews[pageIdx] && (
-                <div className="pageLoading" role="status" aria-label="Rendering page">
+                <div className="pageLoading" role="status" aria-label={L('Rendering page', 'ページを描画しています')}>
                   <svg className="orbit" viewBox="25 25 50 50">
                     <circle className="orbitPath" cx="50" cy="50" r="20" fill="none" />
                   </svg>
@@ -1025,12 +1232,12 @@ export default function Home() {
               {result.pageCount > 1 && (
                 <>
                   <button className="pageNav left"
-                    onClick={() => goPage(-1)} title="Previous page (←)" aria-label="Previous page">
+                    onClick={() => goPage(-1)} title={L('Previous page (←)', '前のページ (←)')} aria-label={L('Previous page', '前のページ')}>
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.25"
                       strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6" /></svg>
                   </button>
                   <button className="pageNav right"
-                    onClick={() => goPage(1)} title="Next page (→)" aria-label="Next page">
+                    onClick={() => goPage(1)} title={L('Next page (→)', '次のページ (→)')} aria-label={L('Next page', '次のページ')}>
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.25"
                       strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6" /></svg>
                   </button>
@@ -1038,11 +1245,11 @@ export default function Home() {
                     {(() => {
                       // in 3D, follow which face the camera currently sees
                       const viewingBack = tab === '3d' && facing3d === 'back';
-                      if (viewingBack && backPageIdx === null) return 'Blank back';
+                      if (viewingBack && backPageIdx === null) return L('Blank back', '裏面 (白紙)');
                       const idx = viewingBack && backPageIdx !== null ? backPageIdx : pageIdx;
                       return result.pageCount === 2
-                        ? (idx === 0 ? 'Front' : 'Back')
-                        : `Page ${idx + 1} / ${result.pageCount}`;
+                        ? (idx === 0 ? L('Front', '表面') : L('Back', '裏面'))
+                        : L(`Page ${idx + 1} / ${result.pageCount}`, `${idx + 1} / ${result.pageCount}ページ`);
                     })()}
                   </div>
                 </>
@@ -1053,8 +1260,9 @@ export default function Home() {
               {tab === '3d' && (
                 <>
                   <button className={`btn ghost small spinToggle ${autoRotate ? 'active' : ''}`}
+                    aria-pressed={autoRotate}
                     onClick={() => setAutoRotate((v) => !v)}
-                    title={autoRotate ? 'Stop rotation' : 'Auto-rotate'}>
+                    title={autoRotate ? L('Stop rotation', '回転を停止') : L('Auto-rotate', '自動回転')}>
                     {autoRotate ? (
                       <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                         <rect x="7" y="5" width="3.4" height="14" rx="1" />
@@ -1065,44 +1273,49 @@ export default function Home() {
                         <path d="M8 5.2v13.6a1 1 0 0 0 1.52.85l11-6.8a1 1 0 0 0 0-1.7l-11-6.8A1 1 0 0 0 8 5.2Z" />
                       </svg>
                     )}
-                    <span>{autoRotate ? 'Stop' : 'Spin'}</span>
+                    <span>{autoRotate ? L('Stop', '停止') : L('Spin', '回転')}</span>
                   </button>
                   <span className="sep" />
                 </>
               )}
               <button className={`btn ghost small ${showGuides ? 'active' : ''}`}
+                aria-pressed={showGuides}
                 onClick={() => setShowGuides((v) => !v)}>
-                Guides
+                {L('Guides', 'ガイド')}
               </button>
               <button className={`btn ghost small ${showDims ? 'active' : ''}`}
+                aria-pressed={showDims}
                 onClick={() => setShowDims((v) => !v)}>
-                Dimensions
+                {L('Dimensions', '寸法')}
               </button>
               <button className={`btn ghost small ${showBleed ? 'active' : ''}`}
+                aria-pressed={showBleed}
                 onClick={() => setShowBleed((v) => !v)}>
-                Bleed
+                {L('Bleed', '塗り足し')}
               </button>
               <button className={`btn ghost small ${showTac ? 'active' : ''}`}
+                aria-pressed={showTac}
                 onClick={() => setShowTac((v) => !v)}>
-                Ink (over {settings.tacLimit}%)
+                {L(`Ink (over ${settings.tacLimit}%)`, `インキ量 (${settings.tacLimit}%超)`)}
               </button>
               {hasWhiteOp && (
                 <button className={`btn ghost small ${simWhiteOp ? 'active' : ''}`}
+                  aria-pressed={simWhiteOp}
                   onClick={() => setSimWhiteOp((v) => !v)}
-                  title="Simulate the printed result: white objects set to overprint disappear">
-                  White-op sim
+                  title={L('Simulate the printed result: white objects set to overprint disappear', '印刷結果をシミュレーションします: オーバープリント設定の白いオブジェクトは消えます')}>
+                  {L('White-op sim', '白ノセ再現')}
                 </button>
               )}
               {tab === '3d' && (
                 <>
                   <span className="sep" />
-                  <select className="ctlSelect" value={paperFinish} title="Paper finish"
+                  <select className="ctlSelect" value={paperFinish} title={L('Paper finish', '用紙の種類')} aria-label={L('Paper finish', '用紙の種類')}
                     onChange={(e) => setPaperFinish(e.target.value as PaperFinish)}>
-                    <option value="gloss">Gloss coated</option>
-                    <option value="matte">Matte coated</option>
-                    <option value="uncoated">Uncoated</option>
+                    <option value="gloss">{L('Gloss coated', 'グロスコート')}</option>
+                    <option value="matte">{L('Matte coated', 'マットコート')}</option>
+                    <option value="uncoated">{L('Uncoated', '上質紙')}</option>
                   </select>
-                  <select className="ctlSelect" value={fold} title="Fold simulation"
+                  <select className="ctlSelect" value={fold} title={L('Fold simulation', '折りのシミュレーション')} aria-label={L('Fold simulation', '折りのシミュレーション')}
                     onChange={(e) => {
                       const v = e.target.value as FoldMode;
                       setFold(v);
@@ -1111,15 +1324,15 @@ export default function Home() {
                       if (v === 'tri') setFoldAngle(60);
                       else if (foldAngle < 80) setFoldAngle(100);
                     }}>
-                    <option value="none">No fold</option>
-                    <option value="half">Half fold</option>
-                    <option value="z">Z fold</option>
-                    <option value="tri">Triangle fold</option>
+                    <option value="none">{L('No fold', '折りなし')}</option>
+                    <option value="half">{L('Half fold', '二つ折り')}</option>
+                    <option value="z">{L('Z fold', 'Z折り')}</option>
+                    <option value="tri">{L('Triangle fold', '三つ折り (三角柱)')}</option>
                   </select>
                   {fold !== 'none' && (
                     <input className="ctlRange" type="range" min={fold === 'tri' ? 60 : 40} max={180} step={1}
-                      value={foldAngle} title={`Fold angle ${foldAngle}°`}
-                      aria-label="Fold opening angle"
+                      value={foldAngle} title={L(`Fold angle ${foldAngle}°`, `折りの角度 ${foldAngle}°`)}
+                      aria-label={L('Fold opening angle', '折りの開き角度')}
                       onChange={(e) => setFoldAngle(+e.target.value)} />
                   )}
                 </>
@@ -1127,41 +1340,43 @@ export default function Home() {
               {markerKind && (
                 <button className="btn ghost small markerClear"
                   style={{ borderColor: MARKER_STYLE[markerKind].color, color: MARKER_STYLE[markerKind].color }}
+                  title={L('Stop showing these locations', 'この位置表示を終了')}
                   onClick={() => setMarkerKind(null)}>
                   <i className="mcDot" style={{ background: MARKER_STYLE[markerKind].color }} />
-                  <span>Showing “{MARKER_STYLE[markerKind].label}”</span>
-                  <span className="mcX" aria-hidden="true">✕</span>
+                  <span>{L(`Showing “${markerLabel(markerKind)}”`, `「${markerLabel(markerKind)}」を表示中`)}</span>
+                  <span className="mcX"><IconX /></span>
                 </button>
               )}
               {tab === '3d' ? (
                 <span className="note">
-                  {paper3d && `${overlaysOn ? 'Data' : 'Trim'} ${Math.round(paper3d.wMm)}×${Math.round(paper3d.hMm)}mm · `}
-                  Drag to rotate / wheel to zoom (cursor-centered)
+                  {/* real size: the file's dimensions × the design scale */}
+                  {paper3d && `${overlaysOn ? L('Data', 'データ') : L('Trim', '仕上がり')} ${Math.round(paper3d.wMm * designScale(settings))}×${Math.round(paper3d.hMm * designScale(settings))}mm · `}
+                  {L('Drag to rotate / wheel to zoom (cursor-centered)', 'ドラッグで回転 / ホイールでズーム (カーソル位置が中心)')}
                 </span>
               ) : (
                 <span className="note">
-                  {!overlaysOn && 'Finished (trimmed) preview · '}
-                  Wheel to zoom (cursor-centered) / drag to pan
+                  {!overlaysOn && L('Finished (trimmed) preview · ', '仕上がり (断裁後) のプレビュー · ')}
+                  {L('Wheel to zoom (cursor-centered) / drag to pan', 'ホイールでズーム (カーソル位置が中心) / ドラッグで移動')}
                 </span>
               )}
             </div>
             {(
               <div className="legend">
-                {showBleed && <span className="key"><span className="swatch" style={{ background: 'rgba(40,110,240,.35)' }} />Bleed (trim-off) area</span>}
-                <span className="key"><span className="swatch" style={{ border: '2px dashed #e11d48', background: 'transparent' }} />Trim line (cut position)</span>
-                <span className="key"><span className="swatch" style={{ border: '2px dashed #0d9488', background: 'transparent' }} />Safe area ({settings.safeMarginMm}mm inside)</span>
-                <span className="key"><span className="swatch" style={{ border: '2px solid #dc2626', background: 'transparent' }} />Low-resolution image</span>
-                {showTac && <span className="key"><span className="swatch" style={{ background: 'rgba(255,40,40,.75)' }} />Total ink over {settings.tacLimit}% (est.)</span>}
+                {showBleed && <span className="key"><span className="swatch" style={{ background: 'rgba(40,110,240,.35)' }} />{L('Bleed (trim-off) area', '塗り足し (断裁で落ちる部分)')}</span>}
+                <span className="key"><span className="swatch" style={{ border: '2px dashed #e11d48', background: 'transparent' }} />{L('Trim line (cut position)', '仕上がり線 (断裁位置)')}</span>
+                <span className="key"><span className="swatch" style={{ border: '2px dashed #0d9488', background: 'transparent' }} />{L(`Safe area (${settings.safeMarginMm}mm inside)`, `文字安全域 (内側${settings.safeMarginMm}mm)`)}</span>
+                <span className="key"><span className="swatch" style={{ border: '2px solid #dc2626', background: 'transparent' }} />{L('Low-resolution image', '低解像度画像')}</span>
+                {showTac && <span className="key"><span className="swatch" style={{ background: 'rgba(255,40,40,.75)' }} />{L(`Total ink over ${settings.tacLimit}% (est.)`, `総インキ量 ${settings.tacLimit}%超 (推定)`)}</span>}
                 {simWhiteOp && (
                   <span className="key">
                     <span className="swatch" style={{ border: `2px solid ${MARKER_STYLE['white-op'].color}`, background: 'transparent' }} />
-                    White-overprint objects removed (simulated, approximate)
+                    {L('White-overprint objects removed (simulated, approximate)', '白ノセのオブジェクトを消した状態 (シミュレーション、近似)')}
                   </span>
                 )}
                 {markerKind && (
                   <span className="key">
                     <span className="swatch" style={{ border: `2.5px solid ${MARKER_STYLE[markerKind].color}`, background: 'transparent' }} />
-                    {MARKER_STYLE[markerKind].label} location (approx.)
+                    {L(`${markerLabel(markerKind)} location (approx.)`, `${markerLabel(markerKind)}の位置 (目安)`)}
                   </span>
                 )}
               </div>
@@ -1169,9 +1384,15 @@ export default function Home() {
           </div>
 
           <div className="footerNote">
+            {locale === 'ja' ? (<>
+              注: このツールは入稿前のセルフチェック用であり、印刷所による正式なデータチェックの代わりにはなりません。ベクターオブジェクトの総インキ量は CMYK 値から正確に判定しますが、画像の総インキ量は推定値です (レンダリングした RGB を標準的なコート紙オフセットのモデルで分版)。重要な暗部は元データで確認してください。
+              {result.kind === 'pdf' && ` 判定基準: 仕上がり ${paperSizeMm(settings.paperId, settings.customWmm, settings.customHmm, settings.landscape).wMm}×${paperSizeMm(settings.paperId, settings.customWmm, settings.customHmm, settings.landscape).hMm}mm / 塗り足し ${settings.bleedMm}mm / インキ上限 ${settings.tacLimit}% / ${settings.minDpi}dpi以上`}
+            </>) : (<>
             Note: This tool is a pre-submission self-check and does not replace the print shop’s official data inspection.
-            Total-ink judgments on pixels are approximations from RGB rendering (CMYK values of vector objects are judged exactly).
+            Total ink of vector objects is judged exactly from their CMYK values; for images it is an estimate
+            (the rendered RGB separated with a standard coated-offset model), so verify critical dark areas in the source file.
             {result.kind === 'pdf' && ` Criteria: finished ${paperSizeMm(settings.paperId, settings.customWmm, settings.customHmm, settings.landscape).wMm}×${paperSizeMm(settings.paperId, settings.customWmm, settings.customHmm, settings.landscape).hMm}mm / bleed ${settings.bleedMm}mm / ink limit ${settings.tacLimit}% / ${settings.minDpi}dpi or higher`}
+            </>)}
           </div>
           </div>
 
@@ -1180,44 +1401,52 @@ export default function Home() {
             onLocate={onLocate}
             activeMarkerKind={markerKind}
             maxHeight={panelMaxH}
+            locale={locale}
           />
         </div>
       )}
 
       {scMounted && (
         <div className={`shortcutsOverlay ${scOpen ? 'open' : ''}`} onClick={closeShortcuts}>
-          <div className="shortcutsCard" onClick={(e) => e.stopPropagation()}>
+          <div
+            className="shortcutsCard" role="dialog" aria-modal="true" aria-labelledby="scTitle"
+            onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => {
+              // the close button is the dialog's only control: keep focus on it
+              if (e.key === 'Tab') { e.preventDefault(); scCloseRef.current?.focus(); }
+            }}
+          >
             <div className="scHead">
-              <span>Keyboard shortcuts</span>
-              <button className="scClose" aria-label="Close" onClick={closeShortcuts}>✕</button>
+              <span id="scTitle">{L('Keyboard shortcuts', 'キーボードショートカット')}</span>
+              <button className="scClose" ref={scCloseRef} aria-label={L('Close', '閉じる')} onClick={closeShortcuts}><IconX /></button>
             </div>
             <div className="scGrid">
               <div className="scGroup">
-                <div className="scGroupTitle">Pages &amp; views</div>
-                <div className="scRow"><span><kbd>←</kbd><kbd>→</kbd></span> Previous / next page</div>
-                <div className="scRow"><span><kbd>2</kbd></span> 2D proof</div>
-                <div className="scRow"><span><kbd>3</kbd></span> 3D preview</div>
-                <div className="scRow"><span><kbd>?</kbd></span> Toggle this help</div>
+                <div className="scGroupTitle">{L('Pages & views', 'ページと表示')}</div>
+                <div className="scRow"><span><kbd>←</kbd><kbd>→</kbd></span>{L(' Previous / next page', ' 前 / 次のページ')}</div>
+                <div className="scRow"><span><kbd>2</kbd></span>{L(' 2D proof', ' 2D校正')}</div>
+                <div className="scRow"><span><kbd>3</kbd></span>{L(' 3D preview', ' 3Dプレビュー')}</div>
+                <div className="scRow"><span><kbd>?</kbd></span>{L(' Toggle this help', ' このヘルプを表示 / 非表示')}</div>
               </div>
               <div className="scGroup">
-                <div className="scGroupTitle">Zoom &amp; fit <span className="scBoth">2D · 3D</span></div>
-                <div className="scRow"><span><kbd>+</kbd><kbd>−</kbd></span> Zoom in / out</div>
-                <div className="scRow"><span><kbd>0</kbd><kbd>⌘0</kbd></span> Fit to view</div>
+                <div className="scGroupTitle">{L('Zoom & fit', 'ズームと全体表示')} <span className="scBoth">2D · 3D</span></div>
+                <div className="scRow"><span><kbd>+</kbd><kbd>−</kbd></span>{L(' Zoom in / out', ' 拡大 / 縮小')}</div>
+                <div className="scRow"><span><kbd>0</kbd><kbd>⌘0</kbd></span>{L(' Fit to view', ' 全体表示')}</div>
               </div>
               <div className="scGroup">
-                <div className="scGroupTitle">Overlays <span className="scBoth">2D · 3D</span></div>
-                <div className="scRow"><span><kbd>G</kbd></span> Toggle guides</div>
-                <div className="scRow"><span><kbd>D</kbd></span> Toggle dimensions</div>
-                <div className="scRow"><span><kbd>B</kbd></span> Toggle bleed</div>
-                <div className="scRow"><span><kbd>I</kbd></span> Toggle ink overlay</div>
-                <div className="scRow"><span><kbd>O</kbd></span> White-overprint sim</div>
-                <div className="scRow"><span><kbd>Esc</kbd></span> Clear “locate” markers</div>
+                <div className="scGroupTitle">{L('Overlays', 'オーバーレイ')} <span className="scBoth">2D · 3D</span></div>
+                <div className="scRow"><span><kbd>G</kbd></span>{L(' Toggle guides', ' ガイドを切り替え')}</div>
+                <div className="scRow"><span><kbd>D</kbd></span>{L(' Toggle dimensions', ' 寸法を切り替え')}</div>
+                <div className="scRow"><span><kbd>B</kbd></span>{L(' Toggle bleed', ' 塗り足しを切り替え')}</div>
+                <div className="scRow"><span><kbd>I</kbd></span>{L(' Toggle ink overlay', ' インキ量の表示を切り替え')}</div>
+                <div className="scRow"><span><kbd>O</kbd></span>{L(' White-overprint sim', ' 白ノセ再現を切り替え')}</div>
+                <div className="scRow"><span><kbd>Esc</kbd></span>{L(' Clear “locate” markers', ' 位置表示のマーカーを消去')}</div>
               </div>
               <div className="scGroup">
-                <div className="scGroupTitle">3D preview</div>
-                <div className="scRow"><span><kbd>Space</kbd></span> Start / stop spin</div>
-                <div className="scRow"><span><kbd>F</kbd></span> Flip front / back</div>
-                <div className="scRow"><span><kbd>R</kbd></span> Reset view</div>
+                <div className="scGroupTitle">{L('3D preview', '3Dプレビュー')}</div>
+                <div className="scRow"><span><kbd>Space</kbd></span>{L(' Start / stop spin', ' 回転の開始 / 停止')}</div>
+                <div className="scRow"><span><kbd>F</kbd></span>{L(' Flip front / back', ' 表面 / 裏面を切り替え')}</div>
+                <div className="scRow"><span><kbd>R</kbd></span>{L(' Reset view', ' 表示をリセット')}</div>
               </div>
             </div>
           </div>

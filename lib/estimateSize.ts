@@ -5,18 +5,18 @@
 //   Size: PDF/AI TrimBox (best) → MediaBox minus standard bleed → MediaBox
 //         Images: pixel dimensions ÷ embedded DPI (JFIF / pHYs)
 
-import { rawScanPdf } from './pdf/rawScan.ts';
-import { interpretContent } from './pdf/contentInterp.ts';
+import { scanBundle, type ScanBundle } from './pdf/scanBundle.ts';
 import { analyzeJpeg, analyzePng, sniffImage } from './imageAnalyzer.ts';
 import { PAPER_PRESETS } from './presets.ts';
 import { MM_PER_PT } from './types.ts';
+import { lt, type LText } from './i18n.ts';
 
 export interface SizeEstimate {
   wMm: number;              // finished-size estimate (portrait/landscape as-is)
   hMm: number;
   presetId: string | null;  // matching preset (null -> custom)
   landscape: boolean;
-  sourceLabel: string;      // how it was derived (shown to the user)
+  sourceLabel: LText;       // how it was derived (shown to the user)
 }
 
 export interface PrecheckInfo {
@@ -67,7 +67,7 @@ function sizeFromBoxes(
     return {
       wMm: w, hMm: h,
       presetId: m?.presetId ?? null, landscape: m?.landscape ?? false,
-      sourceLabel: 'From TrimBox (trim line)',
+      sourceLabel: lt('From TrimBox (trim line)', 'TrimBox (仕上がり線) から'),
     };
   }
   if (media) {
@@ -76,38 +76,47 @@ function sizeFromBoxes(
     const bw = r1(mw - bleedMm * 2), bh = r1(mh - bleedMm * 2);
     const mBleed = matchPreset(bw, bh);
     if (mBleed) {
-      return { wMm: bw, hMm: bh, ...mBleed, sourceLabel: `Page size − ${bleedMm}mm bleed ×2` };
+      return { wMm: bw, hMm: bh, ...mBleed, sourceLabel: lt(`Page size − ${bleedMm}mm bleed ×2`, `ページサイズ − 塗り足し${bleedMm}mm×2`) };
     }
     const pw = r1(mw), ph = r1(mh);
     const mPlain = matchPreset(pw, ph);
     if (mPlain) {
-      return { wMm: pw, hMm: ph, ...mPlain, sourceLabel: 'From page size (bleed may be missing)' };
+      return { wMm: pw, hMm: ph, ...mPlain, sourceLabel: lt('From page size (bleed may be missing)', 'ページサイズから (塗り足しがない可能性があります)') };
     }
     return {
       wMm: bw, hMm: bh, presetId: null, landscape: false,
-      sourceLabel: `Page size − ${bleedMm}mm bleed ×2`,
+      sourceLabel: lt(`Page size − ${bleedMm}mm bleed ×2`, `ページサイズ − 塗り足し${bleedMm}mm×2`),
     };
   }
   return null;
 }
 
-export function precheckFile(bytes: Uint8Array, bleedMm = 3): PrecheckInfo | null {
+// `onScan` receives the structural scan of a PDF. The full check needs exactly
+// the same scan, so the caller can keep it and not scan the file a second time.
+export function precheckFile(bytes: Uint8Array, bleedMm = 3, onScan?: (b: ScanBundle) => void): PrecheckInfo | null {
   const isPdf = bytes.length > 4 &&
     String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]) === '%PDF';
 
   if (isPdf) {
     if (bytes.length > 120 * 1024 * 1024) return null; // keep the confirm step snappy
     try {
-      const raw = rawScanPdf(bytes);
-      const trim = raw.boxes.trim[0];
-      const media = raw.boxes.media[0];
+      const raw = scanBundle(bytes);
+      onScan?.(raw);
+      // first page of the document (page-tree order); when the tree could not
+      // be walked, the first boxes that appear in the file
+      const first = raw.pages?.[0];
+      const trim = first ? first.trim : raw.boxes.trim[0];
+      const media = first ? first.media : raw.boxes.media[0];
+      const bleedBox = first ? first.bleed : raw.boxes.bleed[0];
+      const cropBox = first ? first.crop : raw.boxes.crop[0];
+      const artBox = first ? first.art : raw.boxes.art[0];
 
       let size = sizeFromBoxes(trim, media, bleedMm);
       // Large-format recovery: PDF pages are capped at 14400pt (5080mm); when a
       // box hits that ceiling, Illustrator's true artboard size (from XMP) is the
       // real finished size, so prefer it over the clamped box.
       const PDF_MAX_PT = 14400;
-      const clamped = ([trim, media, raw.boxes.bleed[0], raw.boxes.crop[0], raw.boxes.art[0]] as (number[] | undefined)[])
+      const clamped = ([trim, media, bleedBox, cropBox, artBox] as (number[] | undefined)[])
         .some((b) => !!b && (b[2] >= PDF_MAX_PT - 1 || b[3] >= PDF_MAX_PT - 1));
       if (clamped && raw.aiArtboard &&
           (size == null || raw.aiArtboard.wMm > size.wMm + 1 || raw.aiArtboard.hMm > size.hMm + 1)) {
@@ -116,13 +125,13 @@ export function precheckFile(bytes: Uint8Array, bleedMm = 3): PrecheckInfo | nul
         size = {
           wMm: w, hMm: h,
           presetId: m?.presetId ?? null, landscape: m?.landscape ?? (w > h),
-          sourceLabel: 'From Illustrator artboard (PDF page capped at 5,080mm)',
+          sourceLabel: lt('From Illustrator artboard (PDF page capped at 5,080mm)', 'Illustrator のアートボードから (PDF のページは 5,080mm が上限)'),
         };
       }
 
       // measured bleed: min distance from trim to the outer box on any side
       let measuredBleed: number | null = null;
-      const outer = raw.boxes.bleed[0] ?? media;
+      const outer = bleedBox ?? media;
       if (trim && outer) {
         measuredBleed = r1(Math.max(0, Math.min(
           trim[0] - outer[0], outer[2] - trim[2],
@@ -130,11 +139,11 @@ export function precheckFile(bytes: Uint8Array, bleedMm = 3): PrecheckInfo | nul
         ) * MM_PER_PT));
       }
 
-      const pageCount = (raw.corpus.match(/\/Type\s*\/Page\b(?!s)/g) ?? []).length || 1;
+      const pageCount = raw.pages?.length ?? null;
 
       // colour tendency (operator-level, no rendering)
-      const content = interpretContent(raw.contentStreams, false, raw.csNames);
-      const rgb = content.rgbOps > 0 || raw.scan.hasDeviceRGB || raw.scan.hasCalRGB;
+      const content = raw.content;
+      const rgb = content.rgbOps > 0 || (content.rgbImages ?? 0) > 0 || raw.scan.hasDeviceRGB || raw.scan.hasCalRGB;
       const cmyk = content.cmykFills.length > 0 || raw.scan.hasDeviceCMYK || raw.scan.iccCmykLikely;
       const colorHint: PrecheckInfo['colorHint'] =
         rgb ? 'rgb-mixed' : cmyk ? 'cmyk' : content.grayOps > 0 ? 'gray' : 'unknown';
@@ -168,13 +177,13 @@ export function precheckFile(bytes: Uint8Array, bleedMm = 3): PrecheckInfo | nul
       const bw = r1(dw - bleedMm * 2), bh = r1(dh - bleedMm * 2);
       const mBleed = matchPreset(bw, bh);
       if (mBleed) {
-        size = { wMm: bw, hMm: bh, ...mBleed, sourceLabel: `Image size (${info.embeddedDpi}dpi) − ${bleedMm}mm bleed ×2` };
+        size = { wMm: bw, hMm: bh, ...mBleed, sourceLabel: lt(`Image size (${info.embeddedDpi}dpi) − ${bleedMm}mm bleed ×2`, `画像サイズ (${info.embeddedDpi}dpi) − 塗り足し${bleedMm}mm×2`) };
       } else {
         const pw = r1(dw), ph = r1(dh);
         const mPlain = matchPreset(pw, ph);
         size = mPlain
-          ? { wMm: pw, hMm: ph, ...mPlain, sourceLabel: `From image size (${info.embeddedDpi}dpi)` }
-          : { wMm: pw, hMm: ph, presetId: null, landscape: false, sourceLabel: `From image size (${info.embeddedDpi}dpi) — may include bleed` };
+          ? { wMm: pw, hMm: ph, ...mPlain, sourceLabel: lt(`From image size (${info.embeddedDpi}dpi)`, `画像サイズ (${info.embeddedDpi}dpi) から`) }
+          : { wMm: pw, hMm: ph, presetId: null, landscape: false, sourceLabel: lt(`From image size (${info.embeddedDpi}dpi) — may include bleed`, `画像サイズ (${info.embeddedDpi}dpi) から — 塗り足しを含む可能性があります`) };
       }
     }
 

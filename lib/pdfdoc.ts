@@ -10,10 +10,12 @@
 // layoutH); each page starts with a CTM that maps it onto the PDF page size,
 // and y values are flipped internally.
 
-import pako from 'pako';
+import { deflate } from 'pako';
 import type { CidFontData } from './fontEmbed.ts';
 
 const f2 = (v: number) => String(Math.round(v * 100) / 100);
+// the layout→page scale needs more digits: at 2 decimals the whole page drifts
+const f6 = (v: number) => String(Math.round(v * 1e6) / 1e6);
 
 // WinAnsi code points that differ from Latin-1 (the 0x80–0x9F range)
 const WIN_ANSI_EXTRA: Record<number, number> = {
@@ -71,7 +73,8 @@ export class PdfDoc {
 
   addPage() {
     const s = this.wPt / this.layoutW;
-    this.cur = { chunks: [`q ${f2(s)} 0 0 ${f2(s)} 0 0 cm\n`], images: [] };
+    // opens a graphics state that build() closes with a matching Q
+    this.cur = { chunks: [`q ${f6(s)} 0 0 ${f6(s)} 0 0 cm\n`], images: [] };
     this.pagesBuf.push(this.cur);
   }
 
@@ -212,7 +215,7 @@ export class PdfDoc {
         `<< /Type /FontDescriptor /FontName /${data.psName} /Flags 4 ` +
         `/FontBBox [${data.bbox.join(' ')}] /ItalicAngle 0 /Ascent ${data.ascent} ` +
         `/Descent ${data.descent} /CapHeight ${data.capHeight} /StemV 80 /FontFile2 ${fileN} 0 R >>`);
-      const deflated = pako.deflate(data.fontFile);
+      const deflated = deflate(data.fontFile);
       offsets[fileN] = offset;
       push(`${fileN} 0 obj\n<< /Filter /FlateDecode /Length ${deflated.length} /Length1 ${data.fontFile.length} >>\nstream\n`);
       push(deflated);
@@ -232,12 +235,15 @@ export class PdfDoc {
         `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${f2(this.wPt)} ${f2(this.hPt)}] ` +
         `/Resources << /Font << /F1 3 0 R /F2 4 0 R${cidRes} >>${xobj} >> /Contents ${contentN} 0 R >>`);
 
-      const contentLen = pg.chunks.reduce<number>(
+      // balance the q that addPage() opened (an unbalanced state stack is
+      // flagged by strict preflight RIPs)
+      const chunks: Chunk[] = [...pg.chunks, 'Q\n'];
+      const contentLen = chunks.reduce<number>(
         (s, c) => s + (typeof c === 'string' ? enc.encode(c).length : c.length), 0,
       );
       offsets[contentN] = offset;
       push(`${contentN} 0 obj\n<< /Length ${contentLen} >>\nstream\n`);
-      for (const c of pg.chunks) push(c);
+      for (const c of chunks) push(c);
       push('\nendstream\nendobj\n');
 
       pg.images.forEach((im, i) => {

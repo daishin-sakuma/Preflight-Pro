@@ -4,22 +4,26 @@
 // (composited on top of the artwork before texturing the paper mesh).
 
 import type { AnalysisResult, MarkerKind, Settings } from './types.ts';
-import { PT_PER_MM, pageRenderScale } from './types.ts';
+import { MM_PER_PT, PT_PER_MM, designScale, isLowRes, pageRenderScale, realDpi } from './types.ts';
 import { paperSizeMm } from './presets.ts';
+import { L, tx } from './i18n.ts';
 
-export const MARKER_STYLE: Record<MarkerKind, { color: string; label: string }> = {
-  rgb: { color: '#ff9f43', label: 'RGB' },
-  'white-op': { color: '#ff4fd8', label: 'White overprint' },
-  tac: { color: '#a78bfa', label: 'Ink over limit' },
-  'rich-black': { color: '#facc15', label: 'Rich-black text' },
-  hairline: { color: '#38bdf8', label: 'Hairline' },
-  font: { color: '#ff6161', label: 'Unembedded font' },
-  overprint: { color: '#2dd4bf', label: 'Overprint' },
-  lowres: { color: '#dc2626', label: 'Low-resolution image' },
-  'four-color': { color: '#84cc16', label: '4-color solid' },
-  'three-color': { color: '#f59e0b', label: 'Dense 3-color' },
-  spot: { color: '#22d3ee', label: 'Spot color' },
+export const MARKER_STYLE: Record<MarkerKind, { color: string; label: string; labelJa: string }> = {
+  rgb: { color: '#ff9f43', label: 'RGB', labelJa: 'RGB' },
+  'white-op': { color: '#ff4fd8', label: 'White overprint', labelJa: '白ノセ' },
+  tac: { color: '#a78bfa', label: 'Ink over limit', labelJa: 'インキ量超過' },
+  'rich-black': { color: '#facc15', label: 'Rich-black text', labelJa: 'リッチブラック文字' },
+  hairline: { color: '#38bdf8', label: 'Hairline', labelJa: '極細線' },
+  font: { color: '#ff6161', label: 'Unembedded font', labelJa: '未埋め込みフォント' },
+  overprint: { color: '#2dd4bf', label: 'Overprint', labelJa: 'オーバープリント' },
+  lowres: { color: '#dc2626', label: 'Low-resolution image', labelJa: '低解像度画像' },
+  'four-color': { color: '#84cc16', label: '4-color solid', labelJa: '4色ベタ' },
+  'three-color': { color: '#f59e0b', label: 'Dense 3-color', labelJa: '3色高濃度' },
+  spot: { color: '#22d3ee', label: 'Spot color', labelJa: '特色' },
 };
+
+// name of a marker kind in the active language
+export const markerLabel = (kind: MarkerKind): string => L(MARKER_STYLE[kind].label, MARKER_STYLE[kind].labelJa);
 
 export interface OverlayArgs {
   result: AnalysisResult;
@@ -31,6 +35,11 @@ export interface OverlayArgs {
   showBleed: boolean;       // bleed-zone shading + bleed dimension chips
   markerKind: MarkerKind | null;
   scaleOverride?: number;   // px-per-pt of the target canvas (for hi-res re-renders)
+  // Canvas pixels per on-screen pixel. Labels, chips and line widths are sized
+  // in on-screen pixels × this, so they stay readable however far the canvas
+  // is scaled down (or up) for display. Default: as if the long edge of the
+  // canvas were shown about ANNOTATION_VIEW_PX wide.
+  uiScale?: number;
 }
 
 // White-overprint simulation: overprint-enabled white objects vanish on press
@@ -85,6 +94,11 @@ export function applyWhiteOverprintSim(
   return applied;
 }
 
+// A page is typically shown about this many CSS px along its long edge (3D
+// sheet at the default framing, report figure). Annotation sizes for canvases
+// without a known on-screen scale are derived from it.
+const ANNOTATION_VIEW_PX = 640;
+
 // Draws overlays onto `over` (does NOT clear it — the 2D view clears its
 // transparent overlay first; the 3D compositor draws on top of the artwork).
 export function renderOverlays(over: HTMLCanvasElement, args: OverlayArgs): void {
@@ -94,11 +108,15 @@ export function renderOverlays(over: HTMLCanvasElement, args: OverlayArgs): void
     if (!geom) return;
     const s = args.scaleOverride ?? pageRenderScale(result, pageIdx);
     const vb = geom.viewBoxPt ?? geom.mediaBoxPt;
+    // Design scale: the file is drawn at 1/k of the real size, so a real-world
+    // length (ordered size, safe margin, bleed) is 1/k as long in the file, and
+    // every length read off the file is shown ×k — the same convention the
+    // findings use (lib/checks.ts).
+    const k = designScale(settings);
+    const realMmToPt = (mm: number) => (mm / k) * PT_PER_MM;
 
-    // UI scale for overlay text/lines: canvases now render at ~2200px long edge
-    // (page-size independent), so annotation sizes are normalized to a 1500px
-    // baseline to keep them readable at fit view.
-    const ui = Math.max(1, Math.max(over.width, over.height) / 1500);
+    // UI scale for overlay text/lines (see OverlayArgs.uiScale)
+    const ui = args.uiScale ?? Math.max(1, Math.max(over.width, over.height) / ANNOTATION_VIEW_PX);
 
     const toPx = (xPt: number, yPt: number): [number, number] => [
       (xPt - vb[0]) * s,
@@ -126,9 +144,9 @@ export function renderOverlays(over: HTMLCanvasElement, args: OverlayArgs): void
     let trim = geom.trimBoxPt as [number, number, number, number] | undefined;
     if (!trim) {
       const paper = paperSizeMm(settings.paperId, settings.customWmm, settings.customHmm, settings.landscape);
-      const wPt = paper.wMm * PT_PER_MM, hPt = paper.hMm * PT_PER_MM;
+      const wPt = realMmToPt(paper.wMm), hPt = realMmToPt(paper.hMm);
       const pw = vb[2] - vb[0], ph = vb[3] - vb[1];
-      const fits = (pw - wPt) >= -1 && (ph - hPt) >= -1 && (pw - wPt) < 30 * PT_PER_MM;
+      const fits = (pw - wPt) >= -1 && (ph - hPt) >= -1 && (pw - wPt) < realMmToPt(30);
       if (fits) {
         const mx = (pw - wPt) / 2, my = (ph - hPt) / 2;
         trim = [vb[0] + mx, vb[1] + my, vb[2] - mx, vb[3] - my];
@@ -157,7 +175,7 @@ export function renderOverlays(over: HTMLCanvasElement, args: OverlayArgs): void
         ctx.strokeRect(t.x, t.y, t.w, t.h);
 
         // text-safe area
-        const inset = settings.safeMarginMm * PT_PER_MM * s;
+        const inset = realMmToPt(settings.safeMarginMm) * s;
         ctx.strokeStyle = '#0d9488';
         ctx.setLineDash([3 * ui, 5 * ui]);
         ctx.lineWidth = 1.5 * ui;
@@ -168,15 +186,14 @@ export function renderOverlays(over: HTMLCanvasElement, args: OverlayArgs): void
       // low-dpi image markers
       for (const im of result.images) {
         if (im.page !== pageIdx + 1 || !im.rectPt) continue;
-        if (im.effectiveDpi >= settings.minDpi) continue;
-        if (im.printWidthMm <= 5 || im.printHeightMm <= 5) continue;
+        if (!isLowRes(im, settings)) continue;   // same rule as the finding
         const [x, yBottom] = toPx(im.rectPt.x, im.rectPt.y);
         const wpx = im.rectPt.w * s, hpx = im.rectPt.h * s;
         const y = yBottom - hpx;
         ctx.strokeStyle = '#dc2626';
         ctx.lineWidth = 2.5 * ui;
         ctx.strokeRect(x, y, wpx, hpx);
-        const label = `${im.effectiveDpi}dpi`;
+        const label = `${realDpi(im, settings)}dpi`;
         ctx.font = `bold ${13 * ui}px sans-serif`;
         const tw = ctx.measureText(label).width + 10 * ui;
         ctx.fillStyle = '#dc2626';
@@ -188,15 +205,28 @@ export function renderOverlays(over: HTMLCanvasElement, args: OverlayArgs): void
 
     // ---- dimension annotations (寸法表示) ----
     if (showDims || showBleed) {
+      // real-world millimetres for a length measured in the file
       const mm = (pt: number) => {
-        const v = pt * (25.4 / 72);
+        const v = pt * MM_PER_PT * k;
         return (Math.round(v * 10) / 10).toLocaleString('en-US');
       };
-      const chip = (x: number, y: number, text: string, color: string) => {
+      // Chips keep their on-screen size, so on a small page they can land on
+      // top of each other. A chip that would cover an earlier one is moved
+      // along `dir` (1 = down, -1 = up) until it is clear.
+      const placed: { x: number; y: number; w: number; h: number }[] = [];
+      const chip = (x: number, y: number, text: string, color: string, dir: 1 | -1 = 1) => {
         ctx.font = `bold ${14 * ui}px sans-serif`;
         const w = ctx.measureText(text).width + 12 * ui, h = 21 * ui;
         const bx = Math.max(2, Math.min(x - w / 2, over.width - w - 2));
-        const by = Math.max(2, Math.min(y - h / 2, over.height - h - 2));
+        let by = Math.max(2, Math.min(y - h / 2, over.height - h - 2));
+        const hits = (yy: number) => placed.some((p) =>
+          bx < p.x + p.w && bx + w > p.x && yy < p.y + p.h && yy + h > p.y);
+        for (let i = 0; i < 8 && hits(by); i++) {
+          const next = by + dir * (h + 3 * ui);
+          if (next < 2 || next > over.height - h - 2) break;
+          by = next;
+        }
+        placed.push({ x: bx, y: by, w, h });
         ctx.fillStyle = color;
         ctx.beginPath();
         ctx.roundRect(bx, by, w, h, 4 * ui);
@@ -231,27 +261,27 @@ export function renderOverlays(over: HTMLCanvasElement, args: OverlayArgs): void
           // trim width (top, inside the trim)
           const wy = t.y + 26 * ui;
           dimLine(t.x, wy, t.x + t.w, wy, TRIM_C);
-          chip(t.x + t.w / 2, wy, `Trim ${mm(trimWpt)}mm`, TRIM_C);
+          chip(t.x + t.w / 2, wy, L(`Trim ${mm(trimWpt)}mm`, `仕上がり ${mm(trimWpt)}mm`), TRIM_C);
           // trim height (left, inside the trim)
           const hx = t.x + 26 * ui;
           dimLine(hx, t.y, hx, t.y + t.h, TRIM_C);
           chip(hx + 6 * ui, t.y + t.h / 2, `${mm(trimHpt)}mm`, TRIM_C);
 
           // safe-area label (on the safe-area line)
-          const inset = settings.safeMarginMm * PT_PER_MM * s;
-          chip(t.x + t.w / 2, t.y + inset + 14 * ui, `Safe area (${settings.safeMarginMm}mm inside trim)`, SAFE_C);
+          const inset = realMmToPt(settings.safeMarginMm) * s;
+          chip(t.x + t.w / 2, t.y + inset + 14 * ui, L(`Safe area (${settings.safeMarginMm}mm inside trim)`, `文字安全域 (仕上がり線の内側 ${settings.safeMarginMm}mm)`), SAFE_C);
         }
 
         // bleed widths (actual measured distances trim -> page edge) — own toggle
         if (showBleed) {
           const bTopPt = vb[3] - trim[3];
           const bLeftPt = trim[0] - vb[0];
-          if (bTopPt * (25.4 / 72) > 0.3) {
+          if (bTopPt * MM_PER_PT * k > 0.3) {
             const bx = t.x + t.w - 60 * ui;
             dimLine(bx, 0, bx, t.y, BLEED_C);
-            chip(bx, t.y + 16 * ui, `Bleed ${mm(bTopPt)}mm`, BLEED_C);
+            chip(bx, t.y + 16 * ui, L(`Bleed ${mm(bTopPt)}mm`, `塗り足し ${mm(bTopPt)}mm`), BLEED_C);
           }
-          if (bLeftPt * (25.4 / 72) > 0.3) {
+          if (bLeftPt * MM_PER_PT * k > 0.3) {
             const by = t.y + t.h - 60 * ui;
             dimLine(0, by, t.x, by, BLEED_C);
             chip(t.x + 40 * ui, by, `${mm(bLeftPt)}mm`, BLEED_C);
@@ -261,8 +291,13 @@ export function renderOverlays(over: HTMLCanvasElement, args: OverlayArgs): void
 
       // full data size (bottom center)
       if (showDims) {
+        // "(incl. bleed)" only when the data really extends past the trim
+        const hasBleed = !!trim && Math.max(
+          trim[0] - vb[0], trim[1] - vb[1], vb[2] - trim[2], vb[3] - trim[3],
+        ) * MM_PER_PT * k > 0.3;
         chip(over.width / 2, over.height - 16 * ui,
-          `Data size ${mm(vb[2] - vb[0])}×${mm(vb[3] - vb[1])}mm${trim ? ' (incl. bleed)' : ''}`, DATA_C);
+          L(`Data size ${mm(vb[2] - vb[0])}×${mm(vb[3] - vb[1])}mm${hasBleed ? ' (incl. bleed)' : ''}`,
+            `データサイズ ${mm(vb[2] - vb[0])}×${mm(vb[3] - vb[1])}mm${hasBleed ? ' (塗り足し込み)' : ''}`), DATA_C, -1);
       }
     }
 
@@ -304,7 +339,7 @@ export function renderOverlays(over: HTMLCanvasElement, args: OverlayArgs): void
         ctx.setLineDash([]);
 
         // label chip placed away from the spot, with an arrow pointing at it
-        const label = m.label ?? style.label;
+        const label = m.label != null ? tx(m.label) : markerLabel(markerKind);
         ctx.font = `bold ${13 * ui}px sans-serif`;
         const tw = ctx.measureText(label).width + 12 * ui, th = 20 * ui;
         let cxp = x - tw - 26 * ui;                       // prefer upper-left

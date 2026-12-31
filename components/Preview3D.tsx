@@ -5,11 +5,13 @@
 // selectable paper finish (gloss / matte / uncoated) and fold simulation
 // (half fold / Z fold with an adjustable opening angle).
 
+import { IconMinus, IconPlus } from '@/components/Icons';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { Canvas, useThree, useFrame } from '@react-three/fiber';
 import { OrbitControls, Center } from '@react-three/drei';
 import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
+import { L, type Locale } from '@/lib/i18n';
 
 export interface ViewCommand { cmd: 'front' | 'back' | 'reset'; n: number }
 export type PaperFinish = 'gloss' | 'matte' | 'uncoated';
@@ -18,6 +20,9 @@ export type FoldMode = 'none' | 'half' | 'z' | 'tri';
 interface Props {
   front: HTMLCanvasElement;
   back?: HTMLCanvasElement | null;
+  // bump when front / back were redrawn in place (same canvas objects), so
+  // their textures are refreshed without being rebuilt
+  rev?: number;
   wMm: number;
   hMm: number;
   autoRotate: boolean;
@@ -29,6 +34,8 @@ interface Props {
   onFacing?: (facing: 'front' | 'back') => void; // which face is toward the camera
   // lets the page drive zoom in/out + fit (shared keyboard shortcuts with 2D)
   controlRef?: React.MutableRefObject<Zoom3DApi | null>;
+  // active language: the labels come from L(), the prop makes a switch re-render
+  locale?: Locale;
 }
 
 // paper surface parameters per finish (meshPhysicalMaterial)
@@ -38,6 +45,18 @@ const FINISH: Record<PaperFinish, { roughness: number; clearcoat: number; clearc
   uncoated: { roughness: 0.96, clearcoat: 0, clearcoatRoughness: 1 },
 };
 const EDGE = '#e8e8e6';
+
+// Light rig. 60% of the straight-on illumination is ambient, 40% comes from
+// the key light (front face) / back light (back face); the intensities follow
+// from the lights' angle to the sheet so each face sums to exactly 1.0.
+const KEY_POS: [number, number, number] = [6, 8, 10];
+const BACK_POS: [number, number, number] = [-5, -3, -9];
+const towardSheet = (p: [number, number, number]) => Math.abs(p[2]) / Math.hypot(p[0], p[1], p[2]);
+const LIGHT = {
+  ambient: 0.6 * Math.PI,
+  key: (0.4 * Math.PI) / towardSheet(KEY_POS),
+  back: (0.4 * Math.PI) / towardSheet(BACK_POS),
+};
 const SHEET_T = 0.035;
 
 const makeTex = (src: HTMLCanvasElement) => {
@@ -47,13 +66,18 @@ const makeTex = (src: HTMLCanvasElement) => {
   return t;
 };
 
-function Paper({ front, back, wMm, hMm, finish }: {
+function Paper({ front, back, wMm, hMm, finish, rev }: {
   front: HTMLCanvasElement; back?: HTMLCanvasElement | null;
-  wMm: number; hMm: number; finish: PaperFinish;
+  wMm: number; hMm: number; finish: PaperFinish; rev: number;
 }) {
   const frontTex = useMemo(() => makeTex(front), [front]);
   const backTex = useMemo(() => (back ? makeTex(back) : null), [back]);
   useEffect(() => () => { frontTex.dispose(); backTex?.dispose(); }, [frontTex, backTex]);
+  // the same canvases were redrawn in place: upload the new pixels
+  useEffect(() => {
+    frontTex.needsUpdate = true;
+    if (backTex) backTex.needsUpdate = true;
+  }, [rev, frontTex, backTex]);
 
   // scale: fit long edge to ~10 scene units
   const long = Math.max(wMm, hMm);
@@ -87,10 +111,10 @@ function Paper({ front, back, wMm, hMm, finish }: {
 // region of the back page: viewed from behind, front panel i lines up with
 // back-canvas strip (panels-1-i) — for the triangle fold that back face ends
 // up inside the prism, exactly like the physical piece.
-function FoldedPaper({ front, back, wMm, hMm, panels, angleDeg, sameSide, finish }: {
+function FoldedPaper({ front, back, wMm, hMm, panels, angleDeg, sameSide, finish, rev }: {
   front: HTMLCanvasElement; back?: HTMLCanvasElement | null;
   wMm: number; hMm: number; panels: number; angleDeg: number;
-  sameSide: boolean; finish: PaperFinish;
+  sameSide: boolean; finish: PaperFinish; rev: number;
 }) {
   const parts = useMemo(() => {
     const strip = (src: HTMLCanvasElement, stripIdx: number) => {
@@ -104,7 +128,9 @@ function FoldedPaper({ front, back, wMm, hMm, panels, angleDeg, sameSide, finish
       front: strip(front, i),
       back: back ? strip(back, panels - 1 - i) : null,
     }));
-  }, [front, back, panels]);
+    // `rev`: the canvases were redrawn in place, so the strips are cut again
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [front, back, panels, rev]);
   useEffect(() => () => { parts.forEach((p) => { p.front.dispose(); p.back?.dispose(); }); }, [parts]);
 
   const long = Math.max(wMm, hMm);
@@ -297,7 +323,7 @@ function Rig({ autoRotate, command, wMm, hMm, onFacing, onZoomPct, apiRef }: {
 }
 
 export default function Preview3D({
-  front, back, wMm, hMm, autoRotate, command, stageColor = '#454547',
+  front, back, rev = 0, wMm, hMm, autoRotate, command, stageColor = '#454547',
   finish = 'matte', fold = 'none', foldAngle = 100, onFacing, controlRef,
 }: Props) {
   const [pct, setPct] = useState(100);
@@ -309,25 +335,31 @@ export default function Preview3D({
       <Canvas
         camera={{ position: [0, 0, 14], fov: 40 }}
         style={{ width: '100%', height: '100%' }}
-        gl={{ antialias: true, preserveDrawingBuffer: true }}
+        gl={{ antialias: true }}
+        /* A proof must show the artwork's own colours: no filmic tone mapping
+           (it turns paper white into grey and shifts every colour), and
+           lights balanced so a sheet seen straight on is lit at 1.0 —
+           LIGHT.ambient / π + LIGHT.key · cos / π = 1. Tilting the sheet
+           still shades it. */
+        flat
       >
         <color attach="background" args={[stageColor]} />
-        <ambientLight intensity={1.15} />
-        <directionalLight position={[6, 8, 10]} intensity={1.5} />
-        <directionalLight position={[-5, -3, -9]} intensity={0.8} />
+        <ambientLight intensity={LIGHT.ambient} />
+        <directionalLight position={KEY_POS} intensity={LIGHT.key} />
+        <directionalLight position={BACK_POS} intensity={LIGHT.back} />
         {fold === 'none'
-          ? <Paper front={front} back={back} wMm={wMm} hMm={hMm} finish={finish} />
+          ? <Paper front={front} back={back} wMm={wMm} hMm={hMm} finish={finish} rev={rev} />
           : <FoldedPaper front={front} back={back} wMm={wMm} hMm={hMm}
               panels={fold === 'half' ? 2 : 3} angleDeg={foldAngle}
-              sameSide={fold === 'tri'} finish={finish} />}
+              sameSide={fold === 'tri'} finish={finish} rev={rev} />}
         <Rig autoRotate={autoRotate} command={command} wMm={wMm} hMm={hMm}
           onFacing={onFacing} onZoomPct={setPct} apiRef={api} />
       </Canvas>
       <div className="zoomCtl" onPointerDown={(e) => e.stopPropagation()}>
-        <button title="Zoom out" onClick={() => api.current?.zoomOut()}>−</button>
+        <button title={L('Zoom out', '縮小')} aria-label={L('Zoom out', '縮小')} onClick={() => api.current?.zoomOut()}><IconMinus /></button>
         <span className="zoomPct">{pct}%</span>
-        <button title="Zoom in" onClick={() => api.current?.zoomIn()}>＋</button>
-        <button title="Reset view" onClick={() => api.current?.reset()}>Fit</button>
+        <button title={L('Zoom in', '拡大')} aria-label={L('Zoom in', '拡大')} onClick={() => api.current?.zoomIn()}><IconPlus /></button>
+        <button title={L('Reset view', '表示をリセット')} onClick={() => api.current?.reset()}>{L('Fit', '全体表示')}</button>
       </div>
     </div>
   );

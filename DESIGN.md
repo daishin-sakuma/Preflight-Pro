@@ -45,10 +45,19 @@ than new hex values.
 ## Principles
 - **Restraint over decoration.** No loud coloured banners/borders; convey state
   with a small icon + subtle tint (see `.summaryBanner`).
-- **Line (stroke) icons**, lucide-style, `currentColor`. No emoji in the UI.
+- **Line (stroke) icons**, lucide-style, `currentColor`. No emoji in the UI — and no
+  text glyphs standing in for icons (`✓ ⚠ ✕ ▲ ▼`): use `components/Icons.tsx`
+  (`.icon` is sized in `em`, so it follows the surrounding text).
 - **Optical, not mathematical, centering** for glyphs/arrows (nudge toward mass).
 - **Consistent control tone**: primary = filled accent; everything else = ghost
   (outlined) or bare icon button.
+- **Two languages, always.** Every user-visible string — labels, tooltips,
+  `aria-label`s, findings, report text — is written as `L('English', '日本語')`
+  (`lib/i18n.ts`); never a bare literal. Layouts must hold both: Japanese labels
+  are often shorter but taller per line, English ones longer — let text wrap or
+  size to content rather than fixing a width to one language. Japanese copy is
+  です・ます調, concise, with the print-trade terms the README uses (塗り足し,
+  仕上がりサイズ, 総インキ量, 白ノセ, 特色 …).
 
 ## Only these may stay literal px
 1px hairline borders, positioning nudges (`top: 1px`, `translateX(1px)`), fixed

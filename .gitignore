@@ -1,11 +1,13 @@
 node_modules/
 .next/
 out/
-public/pdf.worker.min.mjs
+public/pdfjs/
 test/fixtures/
 test/out-*.png
+test/out-*.pdf
 *.log
 .DS_Store
 .vercel
 next-env.d.ts
 .env*
+*.tsbuildinfo

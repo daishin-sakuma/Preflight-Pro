@@ -168,6 +168,8 @@ function geomFromBoxes(raw, wPt, hPt) {
   expect(raw.scan.iccCmykLikely === true, 'ai-style: iccCmykLikely');
   expect(raw.scan.overprintTrue === false, 'ai-style: /OPMのみ→オーバープリント誤検知なし');
   expect(raw.gradientCmyk.length >= 2, `ai-style: グラデーション色抽出 (got ${raw.gradientCmyk.length})`);
+  expect(raw.gradientCmyk.every((g) => g.c + g.m + g.y + g.k < 3.9),
+    `ai-style: 特色の色変換関数 (/All → 400%) をグラデーションの色として拾わない (got ${JSON.stringify(raw.gradientCmyk)})`);
 
   const content = interpretContent(raw.contentStreams, false, raw.csNames);
   expect(content.cmykFills.some((c) => Math.abs(c.c - 0.9) < 0.01 && Math.abs(c.m - 0.1) < 0.01),
@@ -504,6 +506,58 @@ function geomFromBoxes(raw, wPt, hPt) {
   let png;
   try { png = analyzePng(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0])); } catch { threw = true; }
   expect(!threw && png?.width === 0, 'png: 途中で切れたファイルで例外を出さない');
+}
+
+// ---------------- printer's marks (crop marks, colour bars) ----------------
+{
+  const judge = (name) => {
+    const raw = rawScanPdf(fx(name));
+    const content = interpretScan(raw);
+    const b = raw.pages[0].boxes;
+    const geoms = [{
+      page: 1, mediaBoxPt: b.media, trimBoxPt: b.trim, bleedBoxPt: b.bleed,
+      widthPt: b.media[2] - b.media[0], heightPt: b.media[3] - b.media[1],
+    }];
+    const res = makeResult('pdf', raw, content, geoms);
+    return { raw, content, res, findings: runChecks(res, DEFAULT_SETTINGS) };
+  };
+  const sev = (fs, id) => fs.find((x) => x.id === id)?.severity ?? null;
+
+  const clean = judge('marks.pdf');
+  expect(clean.raw.scan.usesRegistrationAll && clean.raw.scan.separationNames.length === 0,
+    `marks.pdf: /Separation /Black は特色に数えない (got ${JSON.stringify(clean.raw.scan.separationNames)})`);
+  expect(clean.content.registrationUses === 0 && clean.content.hairlineCount === 0,
+    `marks.pdf: トンボのレジストレーションカラーと細線は絵柄として数えない (reg=${clean.content.registrationUses}, hair=${clean.content.hairlineCount})`);
+  const barColours = clean.content.cmykFills.filter((c) => c.tac >= 300);
+  expect(barColours.length === 2 && barColours.every((c) => c.marksOnly === true)
+    && clean.content.cmykFills.filter((c) => c.tac < 300).every((c) => c.marksOnly !== true),
+    `marks.pdf: カラーバーの色だけが「マークのみ」になる (${JSON.stringify(clean.content.cmykFills.map((c) => [c.tac, c.marksOnly]))})`);
+  expect(clean.findings.every((x) => x.severity !== 'error' && x.severity !== 'warning'),
+    `marks.pdf: トンボ・カラーバー付きの正常なデータにエラーも注意も出ない (got ${JSON.stringify(clean.findings.filter((x) => x.severity === 'error' || x.severity === 'warning').map((x) => x.id))})`);
+  expect(sev(clean.findings, 'marks') === 'info' && sev(clean.findings, 'tac-vector') === 'ok' && sev(clean.findings, 'bleed') === 'ok',
+    `marks.pdf: 除外したことを注記し、塗り足しは BleedBox で判定 (${JSON.stringify(clean.findings.map((x) => [x.id, x.severity]))})`);
+  expect(clean.raw.gradientCmyk.length === 0,
+    `marks.pdf: /All と /Black の色変換関数をグラデーションの色として拾わない (got ${JSON.stringify(clean.raw.gradientCmyk)})`);
+  expect(clean.content.markers.every((m) => m.kind !== 'four-color' && m.kind !== 'hairline'),
+    'marks.pdf: マーク領域には問題箇所のマーカーを置かない');
+  bothLocales(clean.res, DEFAULT_SETTINGS);
+
+  const bad = judge('marks-bad.pdf');
+  const reg = bad.content.markers.filter((m) => m.kind === 'four-color');
+  expect(bad.content.registrationUses === 1 && reg.length === 1 && Math.abs(reg[0].rectPt.x - 200) < 1 && Math.abs(reg[0].rectPt.y - 600) < 1,
+    `marks-bad.pdf: 絵柄の中のレジストレーションカラーは位置つきで検出 (reg=${bad.content.registrationUses}, ${JSON.stringify(reg.map((m) => m.rectPt))})`);
+  expect(sev(bad.findings, '4c-black') === 'error' && sev(bad.findings, 'hairline') === 'warning' && bad.content.hairlineCount === 1,
+    `marks-bad.pdf: 絵柄の中の4色ベタと細線は従来どおり指摘 (hair=${bad.content.hairlineCount})`);
+  expect(sev(bad.findings, '3c-heavy') === null && sev(bad.findings, 'spot') === null,
+    'marks-bad.pdf: カラーバーの3色ベタと /Black は指摘しない');
+  bothLocales(bad.res, DEFAULT_SETTINGS);
+
+  // without a BleedBox the whole page is artwork (PDF default): nothing is excluded
+  const raw = rawScanPdf(fx('marks.pdf'));
+  for (const pg of raw.pages) delete pg.boxes.bleed;
+  const whole = interpretScan(raw);
+  expect(whole.registrationUses === 2 && whole.hairlineCount === 1 && whole.cmykFills.every((c) => c.marksOnly !== true),
+    `BleedBox がなければページ全体を判定する (reg=${whole.registrationUses}, hair=${whole.hairlineCount})`);
 }
 
 // ---------------- i18n helpers ----------------

@@ -49,6 +49,9 @@ than new hex values.
   text glyphs standing in for icons (`✓ ⚠ ✕ ▲ ▼`): use `components/Icons.tsx`
   (`.icon` is sized in `em`, so it follows the surrounding text).
 - **Optical, not mathematical, centering** for glyphs/arrows (nudge toward mass).
+- **Dropdowns draw their own chevron** (`--select-caret`, the chevron of
+  `Icons.tsx`, one per theme), inset from the border as far as the text is on the
+  other side — never the platform arrow, which sits flush against the edge.
 - **Consistent control tone**: primary = filled accent; everything else = ghost
   (outlined) or bare icon button.
 - **Two languages, always.** Every user-visible string — labels, tooltips,

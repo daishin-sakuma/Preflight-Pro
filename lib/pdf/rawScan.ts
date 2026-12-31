@@ -14,7 +14,8 @@ import { MAX_FILE_BYTES } from '../types.ts';
 
 const td = new TextDecoder('latin1');
 
-export interface CsInfo { kind: 'cmyk' | 'rgb' | 'gray' | 'sep' | 'other' }
+// `reg`: the registration colour (/Separation /All) — ink on every plate
+export interface CsInfo { kind: 'cmyk' | 'rgb' | 'gray' | 'sep' | 'other'; reg?: true }
 export interface FontInfo { embedded: boolean; baseFont: string | null }
 // Overprint switches of one ExtGState. `fill` / `stroke`: true/false when the
 // dict sets that parameter, null when it leaves it untouched. `overprint` is
@@ -292,6 +293,10 @@ function inflateCapped(span: Uint8Array, cap: number): Uint8Array | 'over' | nul
 
 const NON_FLATE = /\/(?:DCTDecode|JPXDecode|CCITTFaxDecode|JBIG2Decode|LZWDecode|ASCII85Decode|ASCIIHexDecode|RunLengthDecode|Crypt|DCT|JPX|CCF|LZW|A85|AHx|RL)\b/;
 
+// colorant names of the four process plates: a Separation / DeviceN that names
+// only these is ordinary CMYK output, not a spot colour
+const PROCESS_INKS = ['Cyan', 'Magenta', 'Yellow', 'Black'];
+
 export function rawScanPdf(bytes: Uint8Array): RawScanResult {
   if (bytes.length > MAX_SCAN_BYTES) {
     const mb = Math.round(bytes.length / 1024 / 1024), max = Math.round(MAX_SCAN_BYTES / 1024 / 1024);
@@ -485,13 +490,15 @@ export function rawScanPdf(bytes: Uint8Array): RawScanResult {
           return { kind };
         }
         case 'Separation': {
-          // /All (registration) and /None are not spot inks
+          // /All (registration) and /None are not spot inks, and neither is a
+          // single process plate (/Black is how many tools write K-only text)
           const nm = /^\s*\/([^\s/\]<>()\[]+)/.exec(rest)?.[1];
-          return { kind: nm === 'All' || nm === 'None' ? 'other' : 'sep' };
+          if (nm === 'All') return { kind: 'other', reg: true };
+          return { kind: nm === 'None' || (nm !== undefined && PROCESS_INKS.includes(nm)) ? 'other' : 'sep' };
         }
         case 'DeviceN': {
           const names = /^\s*\[([^\]]*)\]/.exec(rest)?.[1].match(/\/[^\s/\]]+/g) ?? [];
-          const spot = names.some((n) => !['/Cyan', '/Magenta', '/Yellow', '/Black', '/None'].includes(n));
+          const spot = names.some((n) => n !== '/None' && !PROCESS_INKS.includes(n.slice(1)));
           return { kind: spot ? 'sep' : 'other' };
         }
         case 'Indexed': case 'I':
@@ -568,7 +575,7 @@ export function rawScanPdf(bytes: Uint8Array): RawScanResult {
     };
     for (const [name, v] of cat('ColorSpace')) {
       const info = classifyCs(valText(v));
-      if (info.kind !== 'other') res.cs[name] = info;
+      if (info.kind !== 'other' || info.reg) res.cs[name] = info;
     }
     for (const [name, v] of cat('Font')) {
       const f = resolveFont(asDict(v) ?? valText(v));
@@ -727,7 +734,7 @@ export function rawScanPdf(bytes: Uint8Array): RawScanResult {
         /\/ICCBased|\/Separation|\/DeviceN|\/Device(?:CMYK|RGB|Gray)|\/CalRGB|\/Indexed/.test(body) &&
         !/\/Type\s*\/|\/Subtype\s*\//.test(body.slice(0, 200))) {
       const info = classifyCs(body);
-      if (info.kind !== 'other') csNames[name] = info;
+      if (info.kind !== 'other' || info.reg) csNames[name] = info;
     }
     if (fontNames[name] === undefined && /\/Type\s*\/Font\b/.test(body)) {
       const r = resolveFont(body);
@@ -751,16 +758,58 @@ export function rawScanPdf(bytes: Uint8Array): RawScanResult {
     }
   });
 
-  // gradient (shading) endpoint colors from Type-2 functions with 4 components
+  // Gradient (shading) endpoint colours: 4-component Type-2 functions that a
+  // shading actually uses, followed through stitching functions. A bare scan
+  // for /C0 /C1 would also collect the tint transforms of Separation / DeviceN
+  // spaces (/All → [1 1 1 1], a spot ink's CMYK equivalent …): those describe
+  // one ink, they are not colours that get painted.
   const gradientCmyk: { c: number; m: number; y: number; k: number }[] = [];
   {
     const seen = new Set<string>();
-    each(/\/C[01]\s*\[\s*([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s*\]/g, (m) => {
-      const key = m.slice(1, 5).join(',');
-      if (seen.has(key)) return;
-      seen.add(key);
-      gradientCmyk.push({ c: +m[1], m: +m[2], y: +m[3], k: +m[4] });
-    });
+    const visited = new Set<number>();
+    const QUAD = /\/C[01]\s*\[\s*([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s*\]/g;
+    const SPOT_SPACE = /\[\s*\/(?:Separation|DeviceN)\b/g;
+    const FN_REFS = /\/Functions?\s*(?:\[([^\]]*)\]|(\d+)\s+\d+\s+R)/g;
+    // the text with every [/Separation …] / [/DeviceN …] array cut out
+    const withoutTintTransforms = (b: string): string => {
+      let out = '', from = 0;
+      SPOT_SPACE.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = SPOT_SPACE.exec(b)) !== null) {
+        const e = compoundEnd(b, m.index);
+        if (e <= m.index) continue;
+        out += b.slice(from, m.index);
+        from = e;
+        SPOT_SPACE.lastIndex = e;
+      }
+      return out + b.slice(from);
+    };
+    const collect = (body: string, depth: number) => {
+      if (depth > 6) return;
+      const b = withoutTintTransforms(body);
+      QUAD.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = QUAD.exec(b)) !== null) {
+        const key = m.slice(1, 5).join(',');
+        if (seen.has(key)) continue;
+        seen.add(key);
+        gradientCmyk.push({ c: +m[1], m: +m[2], y: +m[3], k: +m[4] });
+      }
+      const refs: number[] = [];
+      FN_REFS.lastIndex = 0;
+      while ((m = FN_REFS.exec(b)) !== null) {
+        if (m[2]) refs.push(+m[2]);
+        else for (const r of m[1].matchAll(/(\d+)\s+\d+\s+R/g)) refs.push(+r[1]);
+      }
+      for (const n of refs) {
+        if (visited.has(n)) continue;
+        visited.add(n);
+        collect(bodyOf(n), depth + 1);
+      }
+    };
+    for (const body of objMap.values()) {
+      if (body.includes('/ShadingType')) collect(body, 0);
+    }
   }
 
   // ---- spot colours ----
@@ -769,12 +818,12 @@ export function rawScanPdf(bytes: Uint8Array): RawScanResult {
   each(/\/Separation\s*\/([^\s/\]<>()\[]+)/g, (m) => {
     const name = decodePdfName(m[1]);
     if (name === 'All') usesRegistrationAll = true;
-    else if (name !== 'None') sepNames.add(name);
+    else if (name !== 'None' && !PROCESS_INKS.includes(name)) sepNames.add(name);
   });
   each(/\/DeviceN\s*\[((?:\s*\/[^\s/\]]+)+)\s*\]/g, (m) => {
     for (const nm of m[1].match(/\/[^\s/\]]+/g) ?? []) {
       const n = decodePdfName(nm.slice(1));
-      if (!['Cyan', 'Magenta', 'Yellow', 'Black', 'None', 'All'].includes(n)) sepNames.add(n);
+      if (n !== 'None' && n !== 'All' && !PROCESS_INKS.includes(n)) sepNames.add(n);
     }
   });
 

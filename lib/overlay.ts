@@ -25,6 +25,19 @@ export const MARKER_STYLE: Record<MarkerKind, { color: string; label: string; la
 // name of a marker kind in the active language
 export const markerLabel = (kind: MarkerKind): string => L(MARKER_STYLE[kind].label, MARKER_STYLE[kind].labelJa);
 
+// Label typeface: the page's own UI font stack (named fonts first), read once.
+// The bare generic `sans-serif` is whatever the browser is set to use for it —
+// on some setups a serif face.
+let labelFontCache: string | null = null;
+function labelFont(): string {
+  if (labelFontCache === null) {
+    let family = '';
+    try { family = getComputedStyle(document.body).fontFamily; } catch { /* no DOM */ }
+    labelFontCache = family || '"Helvetica Neue", Helvetica, Arial, "Hiragino Sans", "Yu Gothic UI", Meiryo, sans-serif';
+  }
+  return labelFontCache;
+}
+
 export interface OverlayArgs {
   result: AnalysisResult;
   settings: Settings;
@@ -153,13 +166,31 @@ export function renderOverlays(over: HTMLCanvasElement, args: OverlayArgs): void
       }
     }
 
-    // bleed zone shading (outside trim) — its own toggle
+    // Outer edge of the bleed: the BleedBox when the file sets one between the
+    // trim and the page edge — what lies beyond it is the marks area (crop
+    // marks, colour bars), not bleed. Otherwise the bleed runs to the page edge.
+    let bleedOuter: [number, number, number, number] = [vb[0], vb[1], vb[2], vb[3]];
+    let hasMarksArea = false;
+    const bb = geom.bleedBoxPt;
+    if (trim && bb && bb.length === 4) {
+      const e = 0.5;
+      const holdsTrim = bb[0] <= trim[0] + e && bb[1] <= trim[1] + e && bb[2] >= trim[2] - e && bb[3] >= trim[3] - e;
+      const insidePage = bb[0] >= vb[0] - e && bb[1] >= vb[1] - e && bb[2] <= vb[2] + e && bb[3] <= vb[3] + e;
+      const smaller = bb[0] - vb[0] > 1 || bb[1] - vb[1] > 1 || vb[2] - bb[2] > 1 || vb[3] - bb[3] > 1;
+      if (holdsTrim && insidePage && smaller) {
+        bleedOuter = [bb[0], bb[1], bb[2], bb[3]];
+        hasMarksArea = true;
+      }
+    }
+
+    // bleed zone shading (trim → outer edge of the bleed) — its own toggle
     if (showBleed && trim) {
       const t = rectPx(trim);
+      const b = rectPx(bleedOuter);
       ctx.save();
       ctx.fillStyle = 'rgba(40, 110, 240, 0.18)';
       ctx.beginPath();
-      ctx.rect(0, 0, over.width, over.height);
+      ctx.rect(b.x, b.y, b.w, b.h);
       ctx.rect(t.x, t.y, t.w, t.h);
       ctx.fill('evenodd');
       ctx.restore();
@@ -194,7 +225,7 @@ export function renderOverlays(over: HTMLCanvasElement, args: OverlayArgs): void
         ctx.lineWidth = 2.5 * ui;
         ctx.strokeRect(x, y, wpx, hpx);
         const label = `${realDpi(im, settings)}dpi`;
-        ctx.font = `bold ${13 * ui}px sans-serif`;
+        ctx.font = `bold ${13 * ui}px ${labelFont()}`;
         const tw = ctx.measureText(label).width + 10 * ui;
         ctx.fillStyle = '#dc2626';
         ctx.fillRect(x, Math.max(0, y - 19 * ui), tw, 19 * ui);
@@ -215,7 +246,7 @@ export function renderOverlays(over: HTMLCanvasElement, args: OverlayArgs): void
       // along `dir` (1 = down, -1 = up) until it is clear.
       const placed: { x: number; y: number; w: number; h: number }[] = [];
       const chip = (x: number, y: number, text: string, color: string, dir: 1 | -1 = 1) => {
-        ctx.font = `bold ${14 * ui}px sans-serif`;
+        ctx.font = `bold ${14 * ui}px ${labelFont()}`;
         const w = ctx.measureText(text).width + 12 * ui, h = 21 * ui;
         const bx = Math.max(2, Math.min(x - w / 2, over.width - w - 2));
         let by = Math.max(2, Math.min(y - h / 2, over.height - h - 2));
@@ -272,32 +303,37 @@ export function renderOverlays(over: HTMLCanvasElement, args: OverlayArgs): void
           chip(t.x + t.w / 2, t.y + inset + 14 * ui, L(`Safe area (${settings.safeMarginMm}mm inside trim)`, `文字安全域 (仕上がり線の内側 ${settings.safeMarginMm}mm)`), SAFE_C);
         }
 
-        // bleed widths (actual measured distances trim -> page edge) — own toggle
+        // bleed widths (measured: trim -> outer edge of the bleed) — own toggle
         if (showBleed) {
-          const bTopPt = vb[3] - trim[3];
-          const bLeftPt = trim[0] - vb[0];
+          const b = rectPx(bleedOuter);
+          const bTopPt = bleedOuter[3] - trim[3];
+          const bLeftPt = trim[0] - bleedOuter[0];
           if (bTopPt * MM_PER_PT * k > 0.3) {
             const bx = t.x + t.w - 60 * ui;
-            dimLine(bx, 0, bx, t.y, BLEED_C);
+            dimLine(bx, b.y, bx, t.y, BLEED_C);
             chip(bx, t.y + 16 * ui, L(`Bleed ${mm(bTopPt)}mm`, `塗り足し ${mm(bTopPt)}mm`), BLEED_C);
           }
           if (bLeftPt * MM_PER_PT * k > 0.3) {
             const by = t.y + t.h - 60 * ui;
-            dimLine(0, by, t.x, by, BLEED_C);
+            dimLine(b.x, by, t.x, by, BLEED_C);
             chip(t.x + 40 * ui, by, `${mm(bLeftPt)}mm`, BLEED_C);
           }
         }
       }
 
-      // full data size (bottom center)
+      // full data size (bottom left — the page badge of multi-page files sits
+      // over the bottom centre of the preview)
       if (showDims) {
         // "(incl. bleed)" only when the data really extends past the trim
         const hasBleed = !!trim && Math.max(
           trim[0] - vb[0], trim[1] - vb[1], vb[2] - trim[2], vb[3] - trim[3],
         ) * MM_PER_PT * k > 0.3;
-        chip(over.width / 2, over.height - 16 * ui,
-          L(`Data size ${mm(vb[2] - vb[0])}×${mm(vb[3] - vb[1])}mm${hasBleed ? ' (incl. bleed)' : ''}`,
-            `データサイズ ${mm(vb[2] - vb[0])}×${mm(vb[3] - vb[1])}mm${hasBleed ? ' (塗り足し込み)' : ''}`), DATA_C, -1);
+        const incl = !hasBleed ? L('', '')
+          : hasMarksArea ? L(' (incl. bleed and marks)', ' (塗り足し・トンボ込み)')
+            : L(' (incl. bleed)', ' (塗り足し込み)');
+        chip(0, over.height - 16 * ui,
+          L(`Data size ${mm(vb[2] - vb[0])}×${mm(vb[3] - vb[1])}mm${incl}`,
+            `データサイズ ${mm(vb[2] - vb[0])}×${mm(vb[3] - vb[1])}mm${incl}`), DATA_C, -1);
       }
     }
 
@@ -340,7 +376,7 @@ export function renderOverlays(over: HTMLCanvasElement, args: OverlayArgs): void
 
         // label chip placed away from the spot, with an arrow pointing at it
         const label = m.label != null ? tx(m.label) : markerLabel(markerKind);
-        ctx.font = `bold ${13 * ui}px sans-serif`;
+        ctx.font = `bold ${13 * ui}px ${labelFont()}`;
         const tw = ctx.measureText(label).width + 12 * ui, th = 20 * ui;
         let cxp = x - tw - 26 * ui;                       // prefer upper-left
         let cyp = y - th - 20 * ui;

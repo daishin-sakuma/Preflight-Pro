@@ -111,10 +111,71 @@ function buildPdf(objects, trailerExtra = '') {
     `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
     '<< /N 4 /Length 4 >>\nstream\nFAKE\nendstream',
     '[/ICCBased 5 0 R]',
-    // gradient function (endpoint inks 140% / 100%K)
+    // gradient function (endpoint inks 140% / 100%K), used by the shading below
     '<< /FunctionType 2 /Domain [0 1] /C0 [0.5 0.4 0.3 0.2] /C1 [0 0 0 1] /N 1 >>',
+    '<< /ShadingType 2 /ColorSpace /DeviceCMYK /Coords [0 0 200 0] /Function 7 0 R >>',
+    // tint transform of a spot ink: its CMYK equivalent is NOT a painted colour
+    '[/Separation /All /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [1 1 1 1] /N 1 >>]',
   ];
   writeFileSync(join(dir, 'ai-style.pdf'), buildPdf(objs));
+}
+
+// ---------------------------------------------------------------------------
+// marks.pdf — a clean A4 job exported WITH printer's marks, the way layout
+// applications write it: the page is larger than the bleed (BleedBox 3mm
+// outside the TrimBox, 10mm of marks area around that), and the marks area
+// holds crop marks stroked in the registration colour (/Separation /All,
+// 0.2pt, all in ONE path), a registration-colour target, and colour-bar
+// patches (C100 M100 Y100 and a 400% patch). K-only artwork is written as
+// /Separation /Black. None of that is a problem with the artwork.
+// marks-bad.pdf — the same page, plus registration colour and a hairline
+// INSIDE the artwork, which are real problems.
+// ---------------------------------------------------------------------------
+for (const bad of [false, true]) {
+  const mm = 72 / 25.4;
+  const MARKS = 10 * mm, BLEED = 3 * mm;
+  const tw = 595.28, th = 841.89;
+  const W = tw + (MARKS + BLEED) * 2, H = th + (MARKS + BLEED) * 2;
+  const n = (v) => v.toFixed(2);
+  const box = (inset) => [inset, inset, W - inset, H - inset].map(n).join(' ');
+  const t0 = MARKS + BLEED;                 // trim offset from the page edge
+  const cropMarks = [                        // every mark in one path, one stroke
+    `${n(t0)} 2 m ${n(t0)} ${n(MARKS - 2)} l`,
+    `2 ${n(t0)} m ${n(MARKS - 2)} ${n(t0)} l`,
+    `${n(W - t0)} 2 m ${n(W - t0)} ${n(MARKS - 2)} l`,
+    `${n(W - 2)} ${n(t0)} m ${n(W - MARKS + 2)} ${n(t0)} l`,
+    `${n(t0)} ${n(H - 2)} m ${n(t0)} ${n(H - MARKS + 2)} l`,
+    `2 ${n(H - t0)} m ${n(MARKS - 2)} ${n(H - t0)} l`,
+    `${n(W - t0)} ${n(H - 2)} m ${n(W - t0)} ${n(H - MARKS + 2)} l`,
+    `${n(W - 2)} ${n(H - t0)} m ${n(W - MARKS + 2)} ${n(H - t0)} l`,
+  ].join(' ');
+  const content = [
+    '0.1 0.05 0 0 k', `${n(MARKS)} ${n(MARKS)} ${n(W - MARKS * 2)} ${n(H - MARKS * 2)} re f`, // pale bg to the bleed edge
+    '0.6 0.5 0.4 0.2 k', '150 300 150 100 re f',                                        // 170% artwork
+    '/CS1 cs 1 scn', '150 500 200 60 re f',                                              // K-only, as /Separation /Black
+    '1 w 0 0 0 1 K', '150 250 m 350 250 l S',
+    // ---- marks area ----
+    '/CS0 CS 1 SCN 0.2 w', `${cropMarks} S`,
+    '/CS0 cs 1 scn', `${n(W / 2 - 4)} 6 8 8 re f`,                                        // registration target
+    '1 1 1 0 k', `4 ${n(H / 2)} 12 12 re f`,                                              // colour bar: C+M+Y
+    '1 1 1 1 k', `4 ${n(H / 2 + 14)} 12 12 re f`,                                         // colour bar: 400%
+    ...(bad ? [
+      '/CS0 cs 1 scn', '200 600 80 40 re f',                                             // registration colour in the artwork
+      '0 0 0 1 K 0.1 w', '150 200 m 350 200 l S',                                         // hairline in the artwork
+    ] : []),
+  ].join('\n');
+  const objs = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${n(W)} ${n(H)}] /BleedBox [${box(MARKS)}] /TrimBox [${box(t0)}] ` +
+    '/Contents 4 0 R /Resources << /ColorSpace << /CS0 5 0 R /CS1 6 0 R >> >> >>',
+    `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
+    '[/Separation /All /DeviceCMYK 7 0 R]',
+    '[/Separation /Black /DeviceCMYK 8 0 R]',
+    '<< /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [1 1 1 1] /N 1 >>',
+    '<< /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 0 0 1] /N 1 >>',
+  ];
+  writeFileSync(join(dir, bad ? 'marks-bad.pdf' : 'marks.pdf'), buildPdf(objs));
 }
 
 // ---------------------------------------------------------------------------

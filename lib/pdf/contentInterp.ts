@@ -162,6 +162,7 @@ interface Paint {
   space: Space;
   color: number[];
   isSep: boolean;         // current colour space is a Separation / DeviceN spot
+  reg: number;            // tint of the registration colour (/Separation /All), 0 when another space is current
 }
 
 interface GState {
@@ -174,14 +175,14 @@ interface GState {
   lineWidth: number;
 }
 
-const clonePaint = (p: Paint): Paint => ({ space: p.space, color: [...p.color], isSep: p.isSep });
+const clonePaint = (p: Paint): Paint => ({ space: p.space, color: [...p.color], isSep: p.isSep, reg: p.reg });
 const cloneState = (s: GState): GState =>
   ({ ...s, ctm: [...s.ctm] as Mat, fill: clonePaint(s.fill), stroke: clonePaint(s.stroke) });
 
 const initialState = (ctm: Mat = IDENT): GState => ({
   ctm,
-  fill: { space: 'other', color: [], isSep: false },
-  stroke: { space: 'other', color: [], isSep: false },
+  fill: { space: 'other', color: [], isSep: false, reg: 0 },
+  stroke: { space: 'other', color: [], isSep: false, reg: 0 },
   opFill: false, opStroke: false, gsUnknown: false, lineWidth: 1,
 });
 
@@ -204,6 +205,24 @@ interface RunOpts {
   state: GState;
   markers: boolean;       // false for streams whose page position is unknown
   depth: number;
+  // The page's artwork area (its BleedBox, user space) when the page is larger
+  // than that: what lies wholly outside is printer's marks — crop and
+  // registration marks, colour bars, slug text — and is not judged.
+  area?: number[];
+}
+
+// tint from which the registration colour counts as a 4-colour solid
+const REG_SOLID = 0.9;
+
+// The area of a page that ends up on (or bleeds off) the sheet: its BleedBox,
+// when the file sets one that is smaller than the page. Without a BleedBox
+// the whole page counts (ISO 32000-1 §14.11.2: it defaults to the CropBox).
+export function artworkArea(boxes: { media?: number[]; crop?: number[]; bleed?: number[] }): number[] | undefined {
+  const b = boxes.bleed;
+  const outer = boxes.crop ?? boxes.media;
+  if (!b || b.length !== 4 || !outer || outer.length !== 4) return undefined;
+  const inside = b[0] - outer[0] > 1 || b[1] - outer[1] > 1 || outer[2] - b[2] > 1 || outer[3] - b[3] > 1;
+  return inside && b[2] > b[0] && b[3] > b[1] ? b : undefined;
 }
 
 function createInterp(
@@ -217,7 +236,7 @@ function createInterp(
   const markerSeen = new Set<string>();
   const visitedForms = new Set<number>();
   const activeForms = new Set<number>();
-  let rgbOps = 0, grayOps = 0, rgbImages = 0, whiteFillWithGs = 0, hairlineCount = 0;
+  let rgbOps = 0, grayOps = 0, rgbImages = 0, whiteFillWithGs = 0, hairlineCount = 0, registrationUses = 0;
   let minLW: number | null = null;
   let formRuns = 0;
 
@@ -241,8 +260,30 @@ function createInterp(
     let tx = 0, ty = 0, fontSize = 12;
     let curFont: string | null = null;
     let path = newBox();
+    // the current subpath, and whether any subpath so far reaches into the
+    // artwork area (one path often holds every crop mark of the page: judging
+    // its overall box would put them all "inside")
+    let sub = newBox();
+    let pathInArt = false;
     const nums: number[] = [];
     let lastName: string | null = null;
+
+    const area = o.area;
+    const inArt = (b: BBox): boolean =>
+      !area || (b.n > 0 && b.x1 > area[0] + 0.5 && b.x0 < area[2] - 0.5 && b.y1 > area[1] + 0.5 && b.y0 < area[3] - 0.5);
+    const closeSub = () => {
+      if (sub.n > 0 && inArt(sub)) pathInArt = true;
+      sub = newBox();
+    };
+    const resetPath = () => { path = newBox(); sub = newBox(); pathInArt = false; };
+    // note where a CMYK colour is painted: in the artwork, or only in the marks
+    const noteUse = (p: Paint, text: boolean, inside: boolean) => {
+      if (p.space !== 'cmyk' || p.color.length !== 4) return;
+      const u = cmykMap.get(p.color.map((v) => Math.round(v * 100)).join(',') + (text ? 'T' : ''));
+      if (!u) return;
+      if (inside) u.marksOnly = false;
+      else if (u.marksOnly === undefined) u.marksOnly = true;
+    };
 
     const addMarker = (kind: MarkerKind, box: BBox | null, label?: string | LText, point = false) => {
       if (!o.markers) return;
@@ -265,6 +306,11 @@ function createInterp(
       if (px > path.x1) path.x1 = px;
       if (py > path.y1) path.y1 = py;
       path.n++;
+      if (px < sub.x0) sub.x0 = px;
+      if (py < sub.y0) sub.y0 = py;
+      if (px > sub.x1) sub.x1 = px;
+      if (py > sub.y1) sub.y1 = py;
+      sub.n++;
     };
 
     const ctmScale = () =>
@@ -317,9 +363,16 @@ function createInterp(
     };
 
     const onPaint = (fills: boolean, strokes: boolean) => {
+      closeSub();
+      const inside = !area || pathInArt;
       if (fills) {
         const p = st.fill;
         const white = isWhite(p);
+        noteUse(p, inText, inside);
+        if (inside && p.reg >= REG_SOLID) {
+          registrationUses++;
+          addMarker('four-color', path, lt('Registration color', 'レジストレーションカラー'));
+        }
         if (p.isSep) addMarker('spot', path, lt('Spot color', '特色'));
         if (p.space === 'rgb' && !white) addMarker('rgb', path, lt('RGB', 'RGB'));
         if (white && overprint(false)) {
@@ -328,11 +381,16 @@ function createInterp(
         } else if (overprint(false)) {
           addMarker('overprint', path, lt('Overprint', 'オーバープリント'));
         }
-        locate(p, inText);
+        if (inside) locate(p, inText);
       }
       if (strokes) {
         const p = st.stroke;
         const white = isWhite(p);
+        noteUse(p, false, inside);
+        if (inside && p.reg >= REG_SOLID) {
+          registrationUses++;
+          addMarker('four-color', path, lt('Registration color', 'レジストレーションカラー'));
+        }
         if (p.isSep) addMarker('spot', path, lt('Spot color', '特色'));
         if (p.space === 'rgb' && !white) addMarker('rgb', path, lt('RGB', 'RGB'));
         if (white && overprint(true)) {
@@ -341,15 +399,16 @@ function createInterp(
         } else if (overprint(true)) {
           addMarker('overprint', path, lt('Overprint', 'オーバープリント'));
         }
-        locate(p, false);
+        if (inside) locate(p, false);
         const eff = st.lineWidth * ctmScale();
-        if (eff > 0 && eff < 0.25) {
+        // (crop and registration marks are fine lines by design)
+        if (inside && eff > 0 && eff < 0.25) {
           hairlineCount++;
           addMarker('hairline', path, `${eff.toFixed(2)}pt`);
         }
-        if (st.lineWidth > 0) minLW = minLW === null ? eff : Math.min(minLW, eff);
+        if (inside && st.lineWidth > 0) minLW = minLW === null ? eff : Math.min(minLW, eff);
       }
-      path = newBox();
+      resetPath();
     };
 
     const setSpace = (p: Paint, name: string | null) => {
@@ -359,6 +418,7 @@ function createInterp(
           : name === 'DeviceGray' ? 'gray'
             : info ? info.kind : 'other';
       p.isSep = kind === 'sep';
+      p.reg = info?.reg ? 1 : 0;    // a Separation starts at full tint
       p.space = kind === 'cmyk' || kind === 'rgb' || kind === 'gray' ? kind : 'other';
       // selecting a space resets the colour to that space's initial value
       p.color = p.space === 'cmyk' ? [0, 0, 0, 1] : p.space === 'rgb' ? [0, 0, 0] : p.space === 'gray' ? [0] : [];
@@ -366,6 +426,11 @@ function createInterp(
 
     // sc / scn / SC / SCN: components for whichever space is current
     const setColor = (p: Paint, isFill: boolean) => {
+      if (p.reg > 0) {
+        const t = nums[nums.length - 1];
+        if (Number.isFinite(t)) p.reg = Math.max(t, 1e-6);   // stays "registration" at tint 0
+        return;
+      }
       if (p.space === 'cmyk' && nums.length >= 4) {
         p.color = nums.slice(-4);
         record(p.color, isFill && inText, isFill, page);
@@ -402,7 +467,9 @@ function createInterp(
             break;
           }
           // ---- path construction ----
-          case 'm': case 'l': {
+          case 'm': closeSub();   // a new subpath starts
+          // falls through
+          case 'l': {
             if (nums.length >= 2) addPathPoint(nums[nums.length - 2], nums[nums.length - 1]);
             break;
           }
@@ -421,14 +488,16 @@ function createInterp(
             break;
           }
           case 're': {
+            closeSub();             // a rectangle is a subpath of its own
             if (nums.length >= 4) {
               const [x, y, w, h] = nums.slice(-4);
               addPathPoint(x, y); addPathPoint(x + w, y);
               addPathPoint(x, y + h); addPathPoint(x + w, y + h);
             }
+            closeSub();
             break;
           }
-          case 'n': path = newBox(); break;
+          case 'n': resetPath(); break;
           // ---- painting ----
           case 'f': case 'F': case 'f*': onPaint(true, false); break;
           case 'B': case 'B*': case 'b': case 'b*': onPaint(true, true); break;
@@ -437,18 +506,18 @@ function createInterp(
           case 'rg': case 'RG': {
             rgbOps++;
             const p = op === 'rg' ? st.fill : st.stroke;
-            p.space = 'rgb'; p.isSep = false; p.color = nums.slice(-3);
+            p.space = 'rgb'; p.isSep = false; p.reg = 0; p.color = nums.slice(-3);
             break;
           }
           case 'g': case 'G': {
             grayOps++;
             const p = op === 'g' ? st.fill : st.stroke;
-            p.space = 'gray'; p.isSep = false; p.color = nums.slice(-1);
+            p.space = 'gray'; p.isSep = false; p.reg = 0; p.color = nums.slice(-1);
             break;
           }
           case 'k': case 'K': {
             const p = op === 'k' ? st.fill : st.stroke;
-            p.space = 'cmyk'; p.isSep = false; p.color = nums.slice(-4);
+            p.space = 'cmyk'; p.isSep = false; p.reg = 0; p.color = nums.slice(-4);
             if (p.color.length === 4) record(p.color, inText && op === 'k', op === 'k', page);
             break;
           }
@@ -492,7 +561,7 @@ function createInterp(
             activeForms.add(num);
             const inner = cloneState(st);
             if (x.matrix) inner.ctm = mul(x.matrix as Mat, st.ctm);
-            run(x.text, { page, res: x.res ?? res, state: inner, markers: o.markers, depth: o.depth + 1 });
+            run(x.text, { page, res: x.res ?? res, state: inner, markers: o.markers, depth: o.depth + 1, area });
             activeForms.delete(num);
             break;
           }
@@ -520,10 +589,17 @@ function createInterp(
           case 'Tj': case 'TJ': case "'": case '"': {
             // glyphs are painted with the fill colour
             const p = st.fill;
+            // (slug text beside the crop marks is not part of the artwork)
+            const inside = inArt(textBox());
             if (p.space === 'cmyk' && p.color.length === 4) {
               record(p.color, true, true, page);
+              noteUse(p, true, inside);
               const heavy = p.color.filter((v) => v >= 0.7).length;
-              if (heavy >= 3) addMarker('rich-black', textBox(), lt('4C text', '4色の文字'), true);
+              if (inside && heavy >= 3) addMarker('rich-black', textBox(), lt('4C text', '4色の文字'), true);
+            }
+            if (inside && p.reg >= REG_SOLID) {
+              registrationUses++;
+              addMarker('four-color', textBox(), lt('Registration color text', 'レジストレーションカラーの文字'), true);
             }
             if (p.isSep) addMarker('spot', textBox(), lt('Spot color text', '特色の文字'), true);
             if (p.space === 'rgb') addMarker('rgb', textBox(), lt('RGB text', 'RGBの文字'), true);
@@ -557,6 +633,7 @@ function createInterp(
     whiteFillWithGs,
     minLineWidthPt: minLW,
     hairlineCount,
+    registrationUses,
     markers,
   });
 
@@ -601,7 +678,7 @@ export function interpretScan(raw: RawScanResult): ContentStats {
   const pageObjs = new Set<number>();
   raw.pages.forEach((pg, i) => {
     for (const n of pg.contentObjs) pageObjs.add(n);
-    interp.run(pg.text, { page: i + 1, res: pg.res, state: initialState(), markers: true, depth: 0 });
+    interp.run(pg.text, { page: i + 1, res: pg.res, state: initialState(), markers: true, depth: 0, area: artworkArea(pg.boxes) });
   });
   // Drawing code no page reached (tiling patterns, annotation appearances,
   // Type 3 glyphs, unused forms): its colours still count, but it has no

@@ -30,6 +30,9 @@
   --text: #e8e8ea;
   --muted: #9d9da6;
   --subtle: #96969f;        /* tertiary text — 4.5:1 or better on ground / panel */
+  /* dropdown chevron (the stroke icon of components/Icons.tsx) in --muted:
+     a background image cannot take currentColor, so it is set per theme */
+  --select-caret: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%239d9da6' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
   /* primary = #7f2100 (deep rust); a darker, moodier take for the dark UI */
   --accent: #7a3109;         /* filled buttons */
   --accent-fg: #ffffff;      /* text/icon colour on an accent fill */
@@ -111,6 +114,7 @@
   --text: #1f232b;
   --muted: #5b6270;
   --subtle: #676d7a;
+  --select-caret: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%235b6270' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
   /* primary = #7f2100 (deep rust); brightened one step for the light UI */
   --accent: #96300a;         /* filled buttons / links */
   --accent-fg: #ffffff;      /* text/icon colour on an accent fill */
@@ -157,11 +161,6 @@ html.i18n-pending body { visibility: hidden; }
 ::selection { background: var(--accent-dim); }
 
 /* visually hidden but available to screen readers & crawlers */
-.srOnly {
-  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
-  overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
-}
-
 /* animate light/dark theme switches at the standard duration. Elements with
    their own `transition` (buttons, etc.) keep it and win the cascade; this only
    provides a default for everything else so colours cross-fade on toggle. */
@@ -340,6 +339,29 @@ select:focus, input[type="number"]:focus {
   box-shadow: 0 0 0 2px var(--ring);
 }
 input[type="number"] { width: 76px; min-width: 0; }
+/* Dropdowns draw their own chevron instead of the platform's, which sits flush
+   against the right border. Text and chevron are inset equally: the text by
+   the left padding, the chevron glyph (the middle half of its 14px box) by
+   --space-4 plus its own side bearing; --space-3 keeps the text clear of it. */
+select {
+  --caret-box: 14px;
+  appearance: none; -webkit-appearance: none;
+  padding-left: var(--space-6);
+  padding-right: calc(var(--space-4) + var(--caret-box) + var(--space-3));
+  background-image: var(--select-caret);
+  background-repeat: no-repeat;
+  background-position: right var(--space-4) center;
+  background-size: var(--caret-box) var(--caret-box);
+  cursor: pointer;
+}
+/* optical centring: Japanese glyphs stand about 1px higher on the line than
+   Latin capitals do, which shows in a box this tight */
+:lang(ja) select { padding-top: calc(var(--space-3) + 1px); padding-bottom: calc(var(--space-3) - 1px); }
+/* forced colours repaint the field, so a fixed-colour chevron could vanish:
+   hand the control back to the platform there */
+@media (forced-colors: active) {
+  select { appearance: auto; -webkit-appearance: auto; background-image: none; padding-right: var(--space-4); }
+}
 .inline { display: flex; align-items: center; gap: var(--space-3); color: var(--muted); }
 
 /* confirm step */
@@ -776,9 +798,13 @@ a.logo { text-decoration: none; }
 /* compact selects / slider inside the preview control bar (paper finish, fold) */
 .previewCtrl .ctlSelect {
   min-width: 0;
-  padding: var(--space-2) var(--space-4);
+  /* as tall as the small buttons beside it; sides as every other dropdown */
+  align-self: stretch;
+  padding-top: var(--space-2); padding-bottom: var(--space-2);
+  line-height: normal;
   font-size: var(--fs-sm);
 }
+:lang(ja) .previewCtrl .ctlSelect { padding-top: calc(var(--space-2) + 1px); padding-bottom: calc(var(--space-2) - 1px); }
 .previewCtrl .ctlRange {
   width: 96px;
   accent-color: var(--accent);
@@ -814,6 +840,10 @@ a.logo { text-decoration: none; }
 .resultsScroll {
   display: flex; flex-direction: column; gap: var(--space-4);
   overflow-y: auto;
+  /* containing block for the visually hidden labels inside: without it they
+     are positioned against the page, escape this box's clipping and make the
+     whole page scroll as far as the panel's hidden content reaches */
+  position: relative;
 }
 /* keep cards at natural height so the panel scrolls instead of squashing them */
 .resultsScroll > .catCard { flex: 0 0 auto; }

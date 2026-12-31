@@ -315,12 +315,21 @@ function paintReport(
   newPage();
 
   // ---- title block (app icon + title, generation info at the right) ----
-  if (logo) p.image(logo, M, y + 1, 46, 46);
-  p.setFont(44, true);
-  p.text(L('Preflight report', 'プリフライトレポート'), logo ? M + 62 : M, y + 40, INK);
-  p.setFont(22, false);
+  // Icon and title form one lockup in the proportions of the app header: the
+  // icon is ~1.4× the type size and the gap 0.4× the icon. The title is
+  // centred on the icon optically — by the middle of the capitals (Latin) or
+  // of the character body (Japanese, set a step smaller because its glyphs
+  // fill the em box) — not by its line box.
+  const ICON = 46, ICON_GAP = 18;
+  const ja = getLocale() === 'ja';
+  const titleSize = ja ? 29 : 32;
+  const titleBase = y + 1 + ICON / 2 + titleSize * (ja ? 0.38 : 0.35);
+  if (logo) p.image(logo, M, y + 1, ICON, ICON);
+  p.setFont(titleSize, true);
+  p.text(L('Preflight report', 'プリフライトレポート'), logo ? M + ICON + ICON_GAP : M, titleBase, INK);
+  p.setFont(20, false);
   const gen = L(`Generated ${new Date().toLocaleString('en-US')} · Preflight Pro`, `作成 ${new Date().toLocaleString('ja-JP')} · Preflight Pro`);
-  p.text(gen, W - M - p.measure(gen), y + 40, SUBTLE);
+  p.text(gen, W - M - p.measure(gen), titleBase, SUBTLE);
   y += 72;
   p.line(M, y, W - M, y, LINE, 2);
   y += 34;
@@ -375,7 +384,15 @@ function paintReport(
     const items = result.findings
       .filter((f) => f.category === cat)
       .sort((a, b) => SEV_RANK[b.severity] - SEV_RANK[a.severity]);
-    ensure(70);
+    // height of one finding: tag + title line, detail lines, page list, gap
+    const blockHeight = (f: (typeof items)[number]) => {
+      p.setFont(21, false);
+      const lines = p.block(f.detail, () => wrap(p, f.detail, CW - 40));
+      return 34 + lines.length * 27 + (f.pages?.length ? 26 : 0) + 18;
+    };
+    // a heading never stays behind at the foot of a page: it moves on together
+    // with the first finding of its section
+    ensure(44 + (items[0] ? blockHeight(items[0]) : 26));
     p.setFont(26, true);
     p.text(`${ci + 1}. ${categoryLabel(cat)}`, M, y, INK);
     y += 14;
@@ -385,8 +402,7 @@ function paintReport(
     for (const f of items) {
       p.setFont(21, false);
       const detailLines = p.block(f.detail, () => wrap(p, f.detail, CW - 40));
-      const blockH = 34 + detailLines.length * 27 + (f.pages?.length ? 26 : 0) + 18;
-      ensure(blockH);
+      ensure(blockHeight(f));
 
       // severity tag
       p.setFont(17, true);

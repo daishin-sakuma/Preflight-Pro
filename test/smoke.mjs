@@ -4,6 +4,7 @@
 //  multi.pdf  -> expects problems on page 2 to be reported although page 1 is clean
 //  objstm.pdf -> expects findings from objects stored in a compressed object stream
 //  small.png  -> expects RGB + サイズ(解像度)不足 errors
+//  marks.pdf / marks-bad.pdf -> printer's marks outside the bleed box are not judged; problems inside the artwork still are
 //  ja-JP browser -> Japanese UI / findings / report, language switch, stored choice
 // Run with: npm run test:e2e            (against `next dev`)
 //           npm run test:e2e:export     (builds, then tests the static export in
@@ -103,6 +104,32 @@ try {
   await expect('bad.pdf', 'white overprint');
   await expect('bad.pdf', 'Hairline');
   await expect('bad.pdf', 'Total ink');
+
+  // The page must end where its content ends, also when the results panel
+  // scrolls on its own (short window): nothing inside the panel may stretch
+  // the page.
+  {
+    await page.setViewportSize({ width: 1440, height: 620 });
+    await sleep(600);
+    const m = await page.evaluate(() => {
+      const panel = document.querySelector('.resultsScroll');
+      return {
+        panelScrolls: panel.scrollHeight > panel.clientHeight + 1,
+        page: document.documentElement.scrollHeight,
+        // bottom edge of the result view, including its own bottom margin
+        content: Math.max(innerHeight, (() => {
+          const wrap = document.querySelector('.resultWrap');
+          return Math.ceil(wrap.getBoundingClientRect().bottom + scrollY + parseFloat(getComputedStyle(wrap).marginBottom));
+        })()),
+      };
+    });
+    m.panelScrolls ? ok('results panel scrolls on its own in a short window') : fail('results panel does not scroll (check is not exercised)');
+    m.page <= m.content + 2
+      ? ok(`page ends with its content (${m.page}px)`)
+      : fail(`page scrolls ${m.page - m.content}px past its content`);
+    await page.setViewportSize({ width: 1440, height: 950 });
+    await sleep(400);
+  }
   (await page.locator('.summaryBanner.fail').count()) > 0
     ? ok('bad.pdf: error banner shown') : fail('bad.pdf: no fail banner');
   {
@@ -183,6 +210,23 @@ try {
   await expect('objstm.pdf', 'white overprint');
   await expect('objstm.pdf', 'Bleed present');
   await expect('objstm.pdf', 'Helvetica');
+
+  // ---- marks.pdf: clean artwork exported with crop marks and colour bars ----
+  await upload('marks.pdf');
+  (await page.locator('.summaryBanner.fail').count()) === 0
+    ? ok('marks.pdf: crop marks and colour bars cause no errors') : fail('marks.pdf: errors reported for printer\'s marks');
+  await expect('marks.pdf', 'Printer\'s marks not judged');
+  await expect('marks.pdf', 'About 3mm of bleed is present');
+  (await bodyHas('4-color solid')) || (await bodyHas('Spot colors used')) || (await bodyHas('Hairlines'))
+    ? fail('marks.pdf: marks were judged as artwork') : ok('marks.pdf: no 4-color / spot / hairline finding from the marks');
+  await page.getByRole('tab', { name: '2D proof' }).click();
+  await sleep(800);
+  await page.screenshot({ path: 'test/out-marks-2d.png' });
+
+  // ---- marks-bad.pdf: the same page with registration colour inside the artwork ----
+  await upload('marks-bad.pdf');
+  await expect('marks-bad.pdf', '4-color solid');
+  await expect('marks-bad.pdf', 'registration color');
 
   // ---- small.png ----
   await upload('small.png');

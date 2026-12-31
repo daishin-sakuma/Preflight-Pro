@@ -328,16 +328,23 @@ export function runChecks(a: AnalysisResult, s: Settings): Finding[] {
   // 3. Ink (TAC / solids / overprint)
   // =====================================================================
   if (a.kind === 'pdf' && a.content && a.scan) {
-    const over = a.content.cmykFills.filter((c) => c.tac > s.tacLimit);
-    const reg4 = a.content.cmykFills.filter((c) => c.c >= 0.99 && c.m >= 0.99 && c.y >= 0.99 && c.k >= 0.99);
-    const heavy3 = a.content.cmykFills.filter(
+    // Colours painted only by printer's marks — crop and registration marks,
+    // colour bars, all outside the bleed box — are not artwork: registration
+    // colour and solid patches are exactly what those marks are made of.
+    const fills = a.content.cmykFills.filter((c) => !c.marksOnly);
+    const marksSkipped = a.content.cmykFills.length - fills.length;
+    const regInArtwork = (a.content.registrationUses ?? 0) > 0;
+    const over = fills.filter((c) => c.tac > s.tacLimit);
+    const reg4 = fills.filter((c) => c.c >= 0.99 && c.m >= 0.99 && c.y >= 0.99 && c.k >= 0.99);
+    const heavy3 = fills.filter(
       (c) => c.tac <= s.tacLimit && [c.c, c.m, c.y].filter((v) => v >= 0.9).length >= 3,
     );
+    const richText = a.content.richBlackText.filter((c) => !c.marksOnly);
 
-    if (reg4.length > 0 || a.scan.usesRegistrationAll) {
+    if (reg4.length > 0 || regInArtwork) {
       out.push(f('4c-black', 'ink', 'error', L('4-color solid (C100 M100 Y100 K100)', '4色ベタ (C100 M100 Y100 K100)'),
-        L(`A 4-color solid${a.scan.usesRegistrationAll ? ' / registration color (a special color for crop marks)' : ''} is used. The ink won't dry, causing set-off and blocking. Change black to K100% or a proper rich black (e.g. C40 M30 Y30 K100).`,
-          `4色ベタ${a.scan.usesRegistrationAll ? ' / レジストレーションカラー (トンボ用の特殊な色)' : ''}が使われています。インキが乾かず、裏移りやブロッキングの原因になります。黒は K100%、または適切なリッチブラック (例: C40 M30 Y30 K100) に変更してください。`),
+        L(`A 4-color solid${regInArtwork ? ' / registration color (a special color for crop marks)' : ''} is used. The ink won't dry, causing set-off and blocking. Change black to K100% or a proper rich black (e.g. C40 M30 Y30 K100).`,
+          `4色ベタ${regInArtwork ? ' / レジストレーションカラー (トンボ用の特殊な色) ' : ''}が使われています。インキが乾かず、裏移りやブロッキングの原因になります。黒は K100%、または適切なリッチブラック (例: C40 M30 Y30 K100) に変更してください。`),
         { markerKind: mk('four-color'), pages: mkPages('four-color').length ? mkPages('four-color') : undefined }));
     }
     if (over.length > 0) {
@@ -347,10 +354,15 @@ export function runChecks(a: AnalysisResult, s: Settings): Finding[] {
         L(`${over.length} color(s) exceed the ${s.tacLimit}% limit (max ${Math.round(worst.tac)}%: ${worstCmyk}). This causes poor drying and set-off — keep the total at or below ${s.tacLimit}%.`,
           `${over.length} 色が上限 ${s.tacLimit}% を超えています (最大 ${Math.round(worst.tac)}%: ${worstCmyk})。乾燥不良や裏移りの原因になるため、合計を ${s.tacLimit}% 以下に抑えてください。`),
         { count: over.length, markerKind: mk('tac'), pages: mkPages('tac').length ? mkPages('tac') : undefined }));
-    } else if (a.content.cmykFills.length > 0 && reg4.length === 0) {
+    } else if (fills.length > 0 && reg4.length === 0 && !regInArtwork) {
       out.push(f('tac-vector', 'ink', 'ok', L(`Total ink (vector) within ${s.tacLimit}%`, `総インキ量 (ベクター) は ${s.tacLimit}% 以内`),
-        L(`All ${a.content.cmykFills.length} detected CMYK color(s) are within the limit.`,
-          `検出した CMYK の色 ${a.content.cmykFills.length} 色は、すべて上限以内です。`)));
+        L(`All ${fills.length} detected CMYK color(s) are within the limit.`,
+          `検出した CMYK の色 ${fills.length} 色は、すべて上限以内です。`)));
+    }
+    if (marksSkipped > 0 || (a.scan.usesRegistrationAll && !regInArtwork)) {
+      out.push(f('marks', 'ink', 'info', L('Printer\'s marks not judged', '印刷用マークは判定の対象外'),
+        L('Crop marks, registration marks and color bars outside the bleed box are not part of the artwork, so the registration color, solid patches and fine lines they use are left out of the ink and line-width checks.',
+          '塗り足しの外側にあるトンボ、レジストレーションマーク、カラーバーは絵柄ではないため、そこで使われているレジストレーションカラー、ベタのパッチ、細い線は、インキ量と線幅のチェックから除外しています。')));
     }
     if (heavy3.length > 0) {
       out.push(f('3c-heavy', 'ink', 'warning', L('Dense 3-color solid', '3色高濃度ベタ'),
@@ -358,11 +370,11 @@ export function runChecks(a: AnalysisResult, s: Settings): Finding[] {
           `C・M・Y のすべてが 90% 以上の色が ${heavy3.length} 色あります。見当ずれや乾燥不良のおそれがあるため、K 版を使った設計に変更してください。`),
         { count: heavy3.length, markerKind: mk('three-color'), pages: mkPages('three-color').length ? mkPages('three-color') : undefined }));
     }
-    if (a.content.richBlackText.length > 0) {
+    if (richText.length > 0) {
       out.push(f('rich-black-text', 'ink', 'warning', L('Rich black used on text', '文字にリッチブラックを使用'),
         L(`Text uses black built from 3+ overlapping inks (rich black). Small text will fringe from misregistration. Use K100% only for body text.`,
           `文字に、3 色以上を掛け合わせた黒 (リッチブラック) が使われています。小さな文字は見当ずれでにじんで見えます。本文の文字は K100% のみにしてください。`),
-        { count: a.content.richBlackText.length, markerKind: mk('rich-black'), pages: mkPages('rich-black').length ? mkPages('rich-black') : undefined }));
+        { count: richText.length, markerKind: mk('rich-black'), pages: mkPages('rich-black').length ? mkPages('rich-black') : undefined }));
     }
 
     // Estimated TAC of placed images (photos etc.) — vector colours were

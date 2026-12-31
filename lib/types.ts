@@ -84,6 +84,10 @@ export interface CmykUsage {
   // where the same colour is first drawn on each FURTHER page (rectPt / page
   // above hold its first appearance), so every page gets its own marker
   more?: { page: number; rectPt: { x: number; y: number; w: number; h: number } }[];
+  // true when the colour is painted only outside the bleed box — crop marks,
+  // registration marks, colour bars. Those are not part of the artwork and are
+  // not judged (undefined: never seen painted, false: used in the artwork).
+  marksOnly?: boolean;
 }
 
 // Page geometry in DISPLAY space: when the page carries /Rotate, every box
@@ -133,6 +137,9 @@ export interface ContentStats {
   whiteFillWithGs: number;         // white fills drawn while an ExtGState is active (potential white overprint)
   minLineWidthPt: number | null;   // thinnest stroke width seen (pt, approx)
   hairlineCount: number;
+  // paints in the registration colour (/Separation /All) inside the artwork;
+  // its use by printer's marks outside the bleed box is not counted
+  registrationUses?: number;
   markers: Marker[];               // locatable spots (rgb / white-op / rich-black / hairline)
 }
 

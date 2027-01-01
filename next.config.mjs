@@ -9,7 +9,13 @@ const nextConfig = {
   output: 'export',
   // `next dev` would otherwise write an AGENTS.md into the project root.
   agentRules: false,
-  experimental: { agentUpgrade: false },
+  experimental: {
+    agentUpgrade: false,
+    // one 404 page for the whole site (app/global-not-found.tsx): the two
+    // languages have separate root layouts, so there is no single layout a
+    // regular not-found page could use
+    globalNotFound: true,
+  },
 };
 
 export default nextConfig;

@@ -1,6 +1,8 @@
 <!doctype html>
 <!--
-  Source of app/opengraph-image.png and app/twitter-image.png (identical files).
+  Source of the share images (Open Graph / X card):
+    og.html      English   public/og-en.png
+    og.html#ja   Japanese  public/og-ja.png
   To export: open at a 1200 x 630 viewport with device pixel ratio 2 and capture a 2400 x 1260 PNG.
 -->
 <html lang="en">
@@ -12,6 +14,17 @@
     font-family: 'Figtree';
     src: url(figtree-latin-wght-normal.woff2) format('woff2');
     font-weight: 300 900;
+  }
+  /* Japanese lines (Figtree is Latin only; SIL OFL, see public/fonts/OFL.txt) */
+  @font-face {
+    font-family: 'Zen Kaku Gothic New';
+    src: url(../public/fonts/ZenKakuGothicNew-Regular.ttf) format('truetype');
+    font-weight: 400;
+  }
+  @font-face {
+    font-family: 'Zen Kaku Gothic New';
+    src: url(../public/fonts/ZenKakuGothicNew-Bold.ttf) format('truetype');
+    font-weight: 700;
   }
   :root {
     --paper: #f5f0e6;
@@ -29,7 +42,7 @@
     overflow: hidden;
     background: var(--paper);
     color: var(--ink);
-    font-family: 'Figtree';
+    font-family: 'Figtree', 'Zen Kaku Gothic New';
     -webkit-font-smoothing: antialiased;
   }
   svg { display: block; }
@@ -45,6 +58,9 @@
   li:nth-child(1) { --dot: var(--cyan); }
   li:nth-child(2) { --dot: var(--magenta); }
   li:nth-child(3) { --dot: var(--yellow); }
+  /* Japanese: the face has two weights and wider glyphs */
+  :lang(ja) p { font-size: 38px; font-weight: 700; letter-spacing: .02em; margin-top: 24px; }
+  :lang(ja) ul { margin-top: 44px; font-size: 25px; font-weight: 700; }
 </style>
 </head>
 <body>
@@ -88,9 +104,17 @@
 </svg>
 <div>
 <h1>Preflight Pro</h1>
-<p>Before-Press Checklist</p>
-<ul><li>3D Preview</li><li>Ink &amp; Overprint</li><li>Bleed &amp; Trim</li></ul>
+<p id="tagline">Before-Press Checklist</p>
+<ul id="points"><li>3D Preview</li><li>Ink &amp; Overprint</li><li>Bleed &amp; Trim</li></ul>
 </div>
 </div>
+<script>
+  if (location.hash === '#ja') {
+    document.documentElement.lang = 'ja';
+    document.getElementById('tagline').textContent = '入稿データのセルフチェック';
+    document.getElementById('points').innerHTML =
+      '<li>3Dプレビュー</li><li>インキ量</li><li>塗り足し</li>';
+  }
+</script>
 </body>
 </html>

@@ -1,6 +1,5 @@
 import type { MetadataRoute } from 'next';
-
-const SITE_URL = 'https://preflight-pro.vercel.app';
+import { SITE_URL } from '@/lib/site';
 
 // Written once at build time: the app is a static export (next.config.mjs).
 export const dynamic = 'force-static';

@@ -15,6 +15,7 @@
     "start": "node scripts/serve-out.mjs",
     "postinstall": "node scripts/copy-worker.mjs",
     "test": "node test/gen-fixtures.mjs && node test/unit.mjs",
+    "test:seo": "node test/seo.mjs",
     "test:e2e": "node test/smoke.mjs",
     "test:e2e:export": "next build && node test/smoke.mjs --export"
   },

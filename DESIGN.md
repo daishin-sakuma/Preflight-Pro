@@ -12,7 +12,7 @@ below so new UI stays consistent with the rest of the app.
 `2, 4, 6, 8, 10, 12, 14, 16, 20, 24, 32, 40` px.
 Use for padding, gap, and margin. Pick the nearest step; don't invent values.
 
-### Type size — `var(--fs-2xs … --fs-lg)`
+### Type size — `var(--fs-2xs … --fs-2xl)`
 | token | px | use |
 |-------|----|-----|
 | `--fs-2xs` | 10 | micro labels, legends, captions, kbd hints |
@@ -21,6 +21,9 @@ Use for padding, gap, and margin. Pick the nearest step; don't invent values.
 | `--fs-base`| 13 | body (default) |
 | `--fs-md`  | 14 | filenames, emphasis, primary button |
 | `--fs-lg`  | 16 | section / dialog headings |
+| `--fs-read`| 15 | body of long-form pages (guide articles) |
+| `--fs-xl`  | 20 | section headings of long-form pages |
+| `--fs-2xl` | 26 | page title of long-form pages |
 
 ### Font weight — `var(--fw-regular/medium/semibold/bold)` = 400 / 500 / 600 / 700
 Body text `medium`/`regular`; labels & buttons `semibold`; headings & values `bold`.

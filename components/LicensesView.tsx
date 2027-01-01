@@ -1,56 +1,34 @@
 'use client';
 
-// Body of /licenses. A client component because the language is only known in
-// the browser (stored choice / browser language); app/licenses/page.tsx stays
-// a server component so it can export the page metadata.
+// Body of the licenses page (/licenses, /ja/licenses). The language comes
+// from the URL; the page file passes it in.
 
-import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import groups from '@/lib/licenses.json';
 import LangToggle from '@/components/LangToggle';
-import { L, detectLocale, getLocale, setLocale, storeLocale, type Locale } from '@/lib/i18n';
+import { L, setLocale, type Locale } from '@/lib/i18n';
+import { localePath, REPO_URL } from '@/lib/site';
 
 // both languages come from lib/licenses.json (scripts/gen-licenses.mjs)
 type Item = { name: string; use: string; useJa: string; license: string; url: string; version?: string };
 
-const MIT_URL = 'https://github.com/daishin-sakuma/Preflight-Pro/blob/main/LICENSE';
-const TRADEMARKS_URL = 'https://github.com/daishin-sakuma/Preflight-Pro/blob/main/TRADEMARKS.md';
+const MIT_URL = `${REPO_URL}/blob/main/LICENSE`;
+const TRADEMARKS_URL = `${REPO_URL}/blob/main/TRADEMARKS.md`;
 
-export default function LicensesView() {
-  // Same flow as the main page (app/page.tsx): the first render after a page
-  // load is English so it matches the exported HTML, and the visitor's
-  // language is applied right after mount. getLocale() is 'en' until then; on
-  // a client-side navigation it is already the language in use.
-  const [locale, setLocaleState] = useState<Locale>(getLocale);
-  setLocale(locale);
-  useEffect(() => {
-    const l = detectLocale();
-    if (l !== locale) setLocaleState(l);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-  useEffect(() => {
-    const root = document.documentElement;
-    root.lang = locale;
-    // the inline script in app/layout.tsx hid the page for a Japanese visitor:
-    // show it once it is in the language it was hidden for
-    if (locale === detectLocale()) root.classList.remove('i18n-pending');
-  }, [locale]);
-  const switchLocale = useCallback((next: Locale) => {
-    setLocale(next);
-    storeLocale(next);
-    setLocaleState(next);
-  }, []);
+export default function LicensesView({ locale }: { locale: Locale }) {
+  setLocale(locale); // before any L() below
+  const home = localePath(locale, '/');
 
   return (
     <>
       <header className="header">
-        <Link className="logo" href="/" title={L('Back to Preflight Pro', 'Preflight Pro に戻る')}>
+        <Link className="logo" href={home} title={L('Back to Preflight Pro', 'Preflight Pro に戻る')}>
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img className="logoImg" src="/logo.png" alt={L('Preflight Pro logo', 'Preflight Pro のロゴ')} width={20} height={20} />
           <span className="mark">Preflight Pro</span>
         </Link>
         <div className="headerActions">
-          <LangToggle locale={locale} onSwitch={switchLocale} />
+          <LangToggle locale={locale} path="/licenses" />
         </div>
       </header>
       <main className="uploadWrap single">
@@ -101,7 +79,7 @@ export default function LicensesView() {
               </ul>
             </div>
           ))}
-          <p className="landingLinks"><Link href="/">{L('Back to Preflight Pro', 'Preflight Pro に戻る')}</Link></p>
+          <p className="landingLinks"><Link href={home}>{L('Back to Preflight Pro', 'Preflight Pro に戻る')}</Link></p>
         </section>
       </main>
     </>

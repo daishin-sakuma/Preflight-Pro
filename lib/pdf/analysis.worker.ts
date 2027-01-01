@@ -9,16 +9,23 @@ import { errorText } from '../i18n.ts';
 
 // The scan of the most recent file, kept under the key the page gave that
 // file. The pre-check and the full check need the same scan; with this the
-// file is scanned (and its bytes copied to this worker) only once.
+// file is scanned (and its bytes copied to this worker) only once. It is held
+// for as long as that file is open and dropped when the page says the file was
+// closed ('forget') — nothing of a file stays behind once the user left it.
 let last: { key: number; bundle: ScanBundle } | null = null;
 
 self.addEventListener('message', (e: MessageEvent) => {
   const { id, type, buf, bleedMm, key } = (e.data ?? {}) as {
-    id: number; type: 'scan' | 'precheck' | 'cached'; buf?: ArrayBuffer; bleedMm?: number; key?: number;
+    id: number; type: 'scan' | 'precheck' | 'cached' | 'forget'; buf?: ArrayBuffer; bleedMm?: number; key?: number;
   };
   const reply = (msg: unknown) => (self as unknown as { postMessage(m: unknown): void }).postMessage(msg);
   const keep = (bundle: ScanBundle) => { last = key === undefined ? null : { key, bundle }; };
   try {
+    if (type === 'forget') {
+      last = null;
+      reply({ id, ok: true, result: null });
+      return;
+    }
     if (type === 'cached') {
       reply({ id, ok: true, result: last && last.key === key ? last.bundle : null });
       return;

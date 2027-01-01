@@ -14,6 +14,7 @@ import type { AnalysisResult, Settings, Severity } from './types.ts';
 import { CATEGORY_ORDER, categoryLabel, formatPages, pageRenderScale } from './types.ts';
 import { L, getLocale, tx } from './i18n.ts';
 import { renderOverlays } from './overlay.ts';
+import { verdictOf } from './verdict.ts';
 import { paperSizeMm, PAPER_PRESETS, presetLabel } from './presets.ts';
 import { PdfDoc, encodeWinAnsi } from './pdfdoc.ts';
 import { SubsetFont } from './fontEmbed.ts';
@@ -303,9 +304,26 @@ function previewComposite(result: AnalysisResult, settings: Settings, pageIdx: n
   return capped;
 }
 
+// Composited previews of the first pages (at most six). The preview cache of
+// a PDF may have dropped a page, so each one is asked for again and composited
+// right away — what the report shows does not depend on what was on screen.
+const REPORT_PREVIEWS = 6;
+async function reportPreviews(result: AnalysisResult, settings: Settings): Promise<Map<number, HTMLCanvasElement>> {
+  const out = new Map<number, HTMLCanvasElement>();
+  const limit = result.ensurePage ? result.pageCount : result.previews.length;
+  for (let i = 0; i < limit && out.size < REPORT_PREVIEWS; i++) {
+    if (!result.previews[i] && result.ensurePage) await result.ensurePage(i);
+    if (result.previews[i]) out.set(i, previewComposite(result, settings, i));
+    // (a long document is not rendered end to end for the sake of six pictures)
+    if (i >= REPORT_PREVIEWS * 2) break;
+  }
+  return out;
+}
+
 function paintReport(
   p: PdfPainter, result: AnalysisResult, settings: Settings,
   logo: HTMLCanvasElement | null,
+  previews: Map<number, HTMLCanvasElement>,
 ): void {
   let y = 0;
   const CW = W - M * 2;
@@ -361,22 +379,35 @@ function paintReport(
   y += 10;
 
   // ---- verdict banner ----
-  const errs = result.findings.filter((x) => x.severity === 'error').length;
-  const warns = result.findings.filter((x) => x.severity === 'warning').length;
-  const oks = result.findings.filter((x) => x.severity === 'ok').length;
-  const verdictColor = errs ? SEV_COLOR.error : warns ? SEV_COLOR.warning : SEV_COLOR.ok;
-  const verdictText = errs
-    ? L('Problems were found that need fixing', '修正が必要な問題が見つかりました')
-    : warns ? L('Ready to submit, but some items are worth reviewing', '入稿できますが、確認をおすすめする項目があります') : L('All checks passed', 'すべてのチェックに合格しました');
-  ensure(96);
-  p.fillRect(M, y, CW, 76, WELL, 10);
-  p.strokeRect(M, y, CW, 76, verdictColor, 2, 10);
-  p.setFont(27, true);
-  p.text(verdictText, M + 28, y + 47, verdictColor);
+  // the same verdict as the result screen (lib/verdict.ts): a report made
+  // while pages are still unmeasured says so instead of "passed"
+  const verdict = verdictOf(result);
+  const { errs, warns, oks } = verdict;
+  const verdictColor = verdict.level === 'fail' ? SEV_COLOR.error
+    : verdict.level === 'incomplete' ? SEV_COLOR.info
+      : verdict.level === 'warn' ? SEV_COLOR.warning : SEV_COLOR.ok;
+  p.setFont(21, false);
+  const noteText = verdict.note ?? '';
+  const noteLines = noteText ? p.block(noteText, () => wrap(p, noteText, CW - 56)) : [];
+  const boxH = 76 + (noteLines.length ? noteLines.length * 28 + 6 : 0);
+  ensure(boxH + 20);
+  p.fillRect(M, y, CW, boxH, WELL, 10);
+  p.strokeRect(M, y, CW, boxH, verdictColor, 2, 10);
   p.setFont(23, false);
   const tally = L(`Errors ${errs} · Warnings ${warns} · OK ${oks}`, `エラー ${errs} · 注意 ${warns} · OK ${oks}`);
-  p.text(tally, W - M - 28 - p.measure(tally), y + 47, MUTED);
-  y += 76 + 44;
+  const tallyW = p.measure(tally);
+  p.text(tally, W - M - 28 - tallyW, y + 47, MUTED);
+  // (the headline steps down a size when it would run into the tally)
+  let headSize = 27;
+  p.setFont(headSize, true);
+  while (headSize > 19 && p.block(verdict.text, () => p.measure(verdict.text)) > CW - 56 - tallyW - 24) {
+    headSize -= 2;
+    p.setFont(headSize, true);
+  }
+  p.block(verdict.text, () => p.text(verdict.text, M + 28, y + 47, verdictColor));
+  p.setFont(21, false);
+  noteLines.forEach((line, i) => p.block(noteText, () => p.text(line, M + 28, y + 84 + i * 28, MUTED)));
+  y += boxH + 44;
 
   // ---- findings by category ----
   const catIndex = CATEGORY_ORDER.filter((cat) => result.findings.some((f) => f.category === cat));
@@ -433,10 +464,7 @@ function paintReport(
   });
 
   // ---- annotated page previews ----
-  const previewIdxs: number[] = [];
-  for (let i = 0; i < result.previews.length && previewIdxs.length < 6; i++) {
-    if (result.previews[i]) previewIdxs.push(i);
-  }
+  const previewIdxs = [...previews.keys()];
   if (previewIdxs.length) {
     ensure(120);
     p.setFont(26, true);
@@ -446,7 +474,7 @@ function paintReport(
     y += 34;
 
     for (const i of previewIdxs) {
-      const comp = previewComposite(result, settings, i);
+      const comp = previews.get(i)!;
       // a single preview may use the rest of the page (a small image over a
       // half-empty page looks unfinished); multiple previews keep a ~two-per-
       // page rhythm with a fixed height cap
@@ -498,8 +526,10 @@ function reportNeedsCjk(result: AnalysisResult): boolean {
 
 export async function downloadReportPdf(result: AnalysisResult, settings: Settings): Promise<void> {
   const p = new PdfPainter();
-  const [logo] = await Promise.all([loadLogoCanvas(), p.loadFonts(reportNeedsCjk(result))]);
-  paintReport(p, result, settings, logo);
+  const [logo, previews] = await Promise.all([
+    loadLogoCanvas(), reportPreviews(result, settings), p.loadFonts(reportNeedsCjk(result)),
+  ]);
+  paintReport(p, result, settings, logo, previews);
   p.finishFonts();
   const pdf = p.doc.build();
   saveBlob(new Blob([pdf as BlobPart], { type: 'application/pdf' }), `${baseName(result.fileName)}-preflight-report.pdf`);

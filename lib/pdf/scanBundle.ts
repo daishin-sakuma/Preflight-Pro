@@ -10,11 +10,13 @@ import { interpretScan } from './contentInterp.ts';
 export interface PageScan {
   media?: number[]; crop?: number[]; trim?: number[]; bleed?: number[]; art?: number[];
   rotate: number;
+  userUnit: number;                  // points per user-space unit (default 1)
 }
 
 export interface ScanBundle {
   scan: PdfScan;
-  // per-page boxes in document order (unrotated user space), or null when the
+  // per-page boxes in document order (unrotated user space, in user-space
+  // units: multiply by the page's userUnit for points), or null when the
   // page tree could not be walked — then `boxes` (order of appearance) is all
   // there is
   pages: PageScan[] | null;
@@ -29,7 +31,7 @@ export function scanBundle(bytes: Uint8Array): ScanBundle {
   const raw = rawScanPdf(bytes);
   return {
     scan: raw.scan,
-    pages: raw.pages ? raw.pages.map((p) => ({ ...p.boxes, rotate: p.rotate })) : null,
+    pages: raw.pages ? raw.pages.map((p) => ({ ...p.boxes, rotate: p.rotate, userUnit: p.userUnit })) : null,
     boxes: raw.boxes,
     aiArtboard: raw.aiArtboard,
     gradientCmyk: raw.gradientCmyk,

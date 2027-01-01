@@ -584,5 +584,349 @@ function geomFromBoxes(raw, wPt, hPt) {
     'i18n: サイズ上限エラーが日英両方の文面を持つ');
 }
 
+// ---------------- ink estimate: region mask at the canvas edges ----------------
+{
+  const { analyzeTac } = await import('../lib/tac.ts');
+  globalThis.ImageData ??= class { constructor(w, h) { this.width = w; this.height = h; this.data = new Uint8ClampedArray(w * h * 4); } };
+  // 4×2 canvas; `black` lists the pixel indexes that are black, the rest is white
+  const canvas = (black) => {
+    const data = new Uint8ClampedArray(4 * 2 * 4).fill(255);
+    for (const i of black) { data[i * 4] = 0; data[i * 4 + 1] = 0; data[i * 4 + 2] = 0; }
+    return { width: 4, height: 2, getContext: () => ({ getImageData: () => ({ data }) }) };
+  };
+  const all = [0, 1, 2, 3, 4, 5, 6, 7];
+  const run = (black, r) => analyzeTac(canvas(black), 1, 400, [r]);
+  const off = [
+    ['左', { x: -3, y: 0, w: 2, h: 1 }], ['右', { x: 5, y: 0, w: 2, h: 1 }],
+    ['上', { x: 0, y: -3, w: 2, h: 2 }], ['下', { x: 0, y: 3, w: 2, h: 2 }],
+    ['不正な値', { x: NaN, y: 0, w: 2, h: 1 }],
+  ];
+  for (const [side, r] of off) {
+    const t = run(all, r);
+    expect(t.evaluated === false && t.maxTac === 0, `tac: ページの外 (${side}) の矩形は何も測定しない (got max=${t.maxTac}, evaluated=${t.evaluated})`);
+  }
+  const corner = run([0], { x: -1, y: -1, w: 2, h: 2 });          // reaches pixel (0,0) only
+  expect(corner.evaluated === true && corner.maxTac > 300, `tac: 左上にはみ出す矩形は重なる部分だけを測定 (max=${corner.maxTac})`);
+  const overflow = run([0, 4], { x: 1, y: 0, w: 10, h: 10 });     // columns 1–3, both rows
+  expect(overflow.evaluated === true && overflow.maxTac === 0, `tac: 右下にはみ出す矩形は列 0 を含めない (max=${overflow.maxTac})`);
+  const mixed = analyzeTac(canvas(all), 1, 400, [{ x: -3, y: 0, w: 2, h: 1 }, { x: 3, y: 1, w: 5, h: 5 }]);
+  expect(mixed.evaluated === true && mixed.maxTac > 300, 'tac: ページ外の矩形が混ざっても、ページ内の矩形は測定する');
+  expect(analyzeTac(canvas(all), 1, 400, []).evaluated === false, 'tac: 領域なしは「未評価」');
+}
+
+// ---------------- PNG: transparency without an alpha channel, per-axis resolution ----------------
+{
+  const pal = analyzePng(fx('trns-palette.png'));
+  expect(pal.colorSpace === 'palette' && pal.hasAlpha === true && pal.alphaSource === 'palette',
+    `png: パレットの tRNS を透明情報として検出 (got ${JSON.stringify([pal.hasAlpha, pal.alphaSource])})`);
+  const opaque = analyzePng(fx('trns-opaque.png'));
+  expect(opaque.hasAlpha === false && opaque.alphaSource === undefined, 'png: すべて 255 の tRNS は透明情報として扱わない');
+  const key = analyzePng(fx('trns-key.png'));
+  expect(key.colorSpace === 'rgb' && key.hasAlpha === true && key.alphaSource === 'color-key', 'png: トゥルーカラーの透明色指定 (tRNS) を検出');
+  const plain = analyzePng(fx('small.png'));
+  expect(plain.hasAlpha === false && plain.embeddedDpi === 72 && plain.embeddedDpiXY === undefined, 'png: 透明情報なし・縦横同じ解像度は従来どおり');
+  const xy = analyzePng(fx('phys-xy.png'));
+  expect(xy.embeddedDpi === null && xy.embeddedDpiXY?.x === 300 && xy.embeddedDpiXY?.y === 150,
+    `png: 縦横で異なる pHYs は 1 つの dpi にまとめない (got ${JSON.stringify([xy.embeddedDpi, xy.embeddedDpiXY])})`);
+  const { precheckFile } = await import('../lib/estimateSize.ts');
+  const pre = precheckFile(fx('phys-xy.png'));
+  expect(pre?.size === null && pre.image.dpi === null && pre.image.dpiXY?.y === 150, 'png: 縦横で異なる解像度からは実寸を推定しない');
+
+  // the finding says what was actually established
+  const geom = [{ page: 1, mediaBoxPt: [0, 0, 612, 859], trimBoxPt: [8.5, 8.5, 603.5, 850.5], widthPt: 612, heightPt: 859 }];
+  const alphaFinding = (info) => {
+    const res = makeResult('image', null, undefined, geom, { imageInfo: { ...pal, width: 2480, height: 3508, ...info } });
+    bothLocales(res, DEFAULT_SETTINGS);
+    return runChecks(res, DEFAULT_SETTINGS).find((x) => x.id === 'img-alpha');
+  };
+  const used = alphaFinding({ alphaUsed: true }), unused = alphaFinding({ alphaUsed: false }), unknown = alphaFinding({});
+  expect(used?.severity === 'warning' && /transparent pixels/.test(used.detail), 'png: 透明な画素を確認できたときは注意');
+  expect(unused?.severity === 'info' && /no transparent pixels/.test(unused.detail), 'png: 透明情報だけで透明な画素がなければ情報どまり');
+  expect(unknown?.severity === 'warning' && /unconfirmed/.test(unknown.detail), 'png: デコードできなかったときは「未確認」と明記して注意');
+  expect(alphaFinding({ hasAlpha: false, alphaSource: undefined }) === undefined, 'png: 透明情報がなければ指摘しない');
+  const xyFinding = runChecks(makeResult('image', null, undefined, geom, { imageInfo: { ...xy, width: 2480, height: 3508 } }), DEFAULT_SETTINGS)
+    .find((x) => x.id === 'img-dpi-meta');
+  expect(/300×150dpi/.test(xyFinding?.title ?? ''), 'png: 縦横で異なる解像度は両方の値を表示');
+  bothLocales(makeResult('image', null, undefined, geom, { imageInfo: { ...xy, width: 2480, height: 3508 } }), DEFAULT_SETTINGS);
+}
+
+// ---------------- UserUnit: lengths are points on paper ----------------
+{
+  const { placedImages } = await import('../lib/pdf/placedImages.ts');
+  const { precheckFile } = await import('../lib/estimateSize.ts');
+  const near = (a, b, tol = 0.05) => Math.abs(a - b) <= tol;
+  const eq = (a, b) => a.length === b.length && a.every((v, i) => near(v, b[i]));
+  const raw = rawScanPdf(fx('user-unit.pdf'));
+  expect(raw.pages?.[0].userUnit === 2 && raw.pages?.[1].userUnit === 1,
+    `userUnit: ページごとの /UserUnit を読み取る (got ${raw.pages?.map((pg) => pg.userUnit)})`);
+
+  // page 1: 360×360 units at 2pt per unit = 720pt = 254mm
+  const m1 = displayMapper(0, raw.pages[0].boxes.media, 2);
+  expect(eq(m1.viewBox, [0, 0, 720, 720]) && near((m1.viewBox[2] - m1.viewBox[0]) * MM_PER_PT, 254),
+    'userUnit: 360 単位 × UserUnit 2 のページ幅は 254mm');
+  expect(eq(m1.box(raw.pages[0].boxes.trim), [20, 20, 700, 700]), 'userUnit: TrimBox も pt に換算');
+  // page 2: no UserUnit, rotated 90°, origin at 100,100 — untouched by page 1's unit
+  const m2 = displayMapper(90, raw.pages[1].boxes.media, raw.pages[1].userUnit);
+  expect(eq(m2.viewBox, [0, 0, 540, 360]) && eq(m2.box([100, 100, 110, 120]), [0, 350, 20, 360]),
+    'userUnit: UserUnit のないページ (90° 回転・原点が 0,0 でない) は従来どおり');
+  const m2x = displayMapper(90, raw.pages[1].boxes.media, 2);
+  expect(eq(m2x.viewBox, [0, 0, 1080, 720]) && eq(m2x.box([100, 100, 110, 120]), [0, 700, 40, 720]),
+    'userUnit: 回転と原点の移動のあとで単位を掛ける');
+
+  // the image drawn at 72×72 units: 144pt = 50.8mm on paper, 36dpi
+  const OPS = { save: 1, restore: 2, transform: 3, paintFormXObjectBegin: 4, paintFormXObjectEnd: 5, paintImageXObject: 6, paintInlineImageXObject: 7, paintImageMaskXObject: 8 };
+  const ops = (list) => ({ fnArray: list.map((x) => x[0]), argsArray: list.map((x) => x[1] ?? null) });
+  const placed = ops([[1], [3, [72, 0, 0, 72, 0, 0]], [6, ['img']], [2]]);
+  const at2 = placedImages(placed, OPS, () => ({ width: 72, height: 72 }), { page: 1, unit: 2, toDisplay: m1.rect });
+  expect(at2.images.length === 1 && at2.images[0].effectiveDpi === 36 && near(at2.images[0].printWidthMm, 50.8)
+    && eq(Object.values(at2.images[0].rectPt), [0, 0, 144, 144]),
+    `userUnit: 配置画像は 50.8mm・36dpi (got ${JSON.stringify(at2.images[0])})`);
+  const at1 = placedImages(placed, OPS, () => ({ width: 72, height: 72 }), { page: 1, unit: 1, toDisplay: (r) => r });
+  expect(at1.images[0].effectiveDpi === 72 && near(at1.images[0].printWidthMm, 25.4), 'userUnit: UserUnit 1 なら 25.4mm・72dpi のまま');
+
+  // line widths: 0.2 units is 0.4pt on page 1 (fine) but 0.2pt on page 2 (a hairline)
+  const content = interpretScan(raw);
+  const hair = content.markers.filter((m) => m.kind === 'hairline').map((m) => `${m.page}:${tx(m.label)}`);
+  expect(content.hairlineCount === 2 && hair.join() === '1:0.20pt,2:0.20pt',
+    `userUnit: 線幅は pt に換算して判定 (got ${content.hairlineCount} / ${hair})`);
+
+  // pre-check size: TrimBox 340 units × 2pt = 239.9mm, bleed 10 units = 7.1mm
+  const pre = precheckFile(fx('user-unit.pdf'));
+  expect(near(pre?.size?.wMm, 239.9) && near(pre.size.hMm, 239.9) && near(pre.bleedMm, 7.1),
+    `userUnit: 事前チェックのサイズ推定も実寸 (got ${JSON.stringify([pre?.size?.wMm, pre?.bleedMm])})`);
+
+  // images that cannot be resolved are counted, not dropped
+  const three = ops([
+    [1], [3, [200, 0, 0, 200, 0, 0]], [6, ['ok']], [2],
+    [1], [3, [200, 0, 0, 200, 0, 300]], [6, ['throws']], [2],
+    [1], [3, [200, 0, 0, 200, 0, 600]], [6, ['missing']], [2],
+    [1], [3, [0.5, 0, 0, 0.5, 0, 0]], [6, ['missing']], [2],       // under a point: not a picture
+  ]);
+  const found = placedImages(three, OPS, (id) => {
+    if (id === 'throws') throw new Error('not resolved yet');
+    return id === 'ok' ? { width: 1000, height: 1000 } : null;
+  }, { page: 4, unit: 1, toDisplay: (r) => r });
+  expect(found.images.length === 1 && found.unresolved === 2,
+    `images: サイズを取得できない画像は「未解決」として数える (got ${found.images.length} / ${found.unresolved})`);
+}
+
+// ---------------- per-page measurement: state, ordering, cache ----------------
+{
+  const { createPageStore } = await import('../lib/pdf/pageStore.ts');
+  const { verdictOf } = await import('../lib/verdict.ts');
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+
+  // a clean one-page file to hang the measurement on
+  const raw = rawScanPdf(fx('good.pdf'));
+  const content = interpretScan(raw);
+  const geomOf = (i) => {
+    const pg = raw.pages[0];
+    const map = displayMapper(0, pg.boxes.media);
+    return {
+      page: i + 1, mediaBoxPt: map.box(pg.boxes.media), trimBoxPt: map.box(pg.boxes.trim),
+      bleedBoxPt: pg.boxes.bleed ? map.box(pg.boxes.bleed) : undefined,
+      widthPt: map.viewBox[2] - map.viewBox[0], heightPt: map.viewBox[3] - map.viewBox[1],
+    };
+  };
+  const resultOf = (store, n) => makeResult('pdf', raw, content, Array.from({ length: n }, (_, i) => geomOf(i)), store.snapshot());
+  const judged = (store, n, locale = 'en') => {
+    setLocale(locale);
+    try {
+      const res = resultOf(store, n);
+      res.findings = runChecks(res, DEFAULT_SETTINGS);
+      return { res, verdict: verdictOf(res) };
+    } finally { setLocale('en'); }
+  };
+  const lowRes = (page) => ({ page, pxWidth: 72, pxHeight: 72, printWidthMm: 25.4, printHeightMm: 25.4, effectiveDpi: 72, rectPt: { x: 100, y: 100, w: 72, h: 72 } });
+  // a renderer whose pages can be held back and released by the test
+  const harness = (n, { budget = 1e9, images = {}, fail = new Set(), hold = new Set() } = {}) => {
+    const calls = [], released = [], gates = new Map();
+    const store = createPageStore({
+      pageCount: n,
+      pixelBudget: budget,
+      release: (c) => released.push(c.page),
+      render: async (p) => {
+        calls.push(p);
+        if (hold.has(p)) await new Promise((open) => gates.set(p, open));
+        if (fail.has(p)) throw new Error(`page ${p} broke`);
+        const im = images[p] ?? [];
+        return {
+          canvas: { page: p, n: calls.length }, scale: 2, pixels: 100,
+          images: im, imagesKnown: true, unresolved: 0,
+          tac: { page: p, maxTac: 0, overLimitRatio: 0, evaluated: im.length > 0, heat: { page: p } },
+        };
+      },
+    });
+    return { store, calls, released, open: (p) => gates.get(p)?.(), fail, hold };
+  };
+
+  // 8 pages: everything measured up front → a verdict
+  {
+    const h = harness(8);
+    for (let i = 0; i < 8; i++) await h.store.ensure(i);
+    const { res, verdict } = judged(h.store, 8);
+    expect(res.coverage.pending === 0 && res.coverage.measured === 8 && verdict.level !== 'incomplete' && verdict.note === null,
+      `measure: 8 ページすべて測定済みなら通常の判定 (got ${verdict.level})`);
+    bothLocales(res, DEFAULT_SETTINGS);
+  }
+
+  // 9 pages, the ninth not measured: no pass, in either language, and the
+  // problem on page 9 changes the verdict the moment it is measured —
+  // although page 1 is the one being looked at by then
+  {
+    const h = harness(9, { images: { 9: [lowRes(9)] }, hold: new Set([9]) });
+    for (let i = 0; i < 8; i++) await h.store.ensure(i);
+    const before = judged(h.store, 9), beforeJa = judged(h.store, 9, 'ja');
+    expect(before.verdict.level === 'incomplete' && before.verdict.pending === 1 && /1 of 9 pages not measured/.test(before.verdict.note),
+      `measure: 9 ページ目が未測定の間は合格にしない (got ${before.verdict.level} / ${before.verdict.note})`);
+    expect(beforeJa.verdict.level === 'incomplete' && /9 ページ中 1 ページが未測定/.test(beforeJa.verdict.note) && JA.test(beforeJa.verdict.text),
+      `measure: 日本語でも未測定の件数を表示 (got ${beforeJa.verdict.note})`);
+    const dpi = before.res.findings.find((x) => x.id === 'dpi');
+    expect(dpi?.severity === 'info' && !/vector only/.test(dpi.detail) && !before.res.findings.some((x) => x.category === 'resolution' && x.severity === 'ok')
+      && before.res.findings.some((x) => x.id === 'measure-pending'),
+      'measure: 未測定ページがある間は解像度を OK・「ベクターのみ」と言い切らない');
+    bothLocales(before.res, DEFAULT_SETTINGS);
+
+    let notified = 0;
+    h.store.subscribe(() => { notified++; });
+    const page9 = h.store.ensure(8);                 // open page 9: rendering is held
+    await tick();
+    expect(await h.store.ensure(0) === true && notified === 0, 'measure: 描画中に 1 ページ目へ戻れる (キャッシュ済み、変化なし)');
+    h.open(9);                                       // page 9 completes with nobody waiting on it
+    await page9;
+    const after = judged(h.store, 9);
+    expect(notified === 1 && after.res.coverage.pending === 0 && after.res.images.length === 1 && after.verdict.level === 'fail'
+      && after.res.findings.find((x) => x.id === 'dpi')?.severity === 'error',
+      `measure: 表示ページに関係なく、測定完了が判定に反映される (got notified=${notified}, ${after.verdict.level})`);
+    bothLocales(after.res, DEFAULT_SETTINGS);
+  }
+
+  // several pages unmeasured; one fails, is reported, and can be retried
+  {
+    const h = harness(12, { fail: new Set([11]) });
+    for (let i = 0; i < 8; i++) await h.store.ensure(i);
+    const some = judged(h.store, 12);
+    expect(some.verdict.level === 'incomplete' && some.verdict.pending === 4 && /4 of 12 pages/.test(some.verdict.note),
+      `measure: 複数ページが未測定 (got ${some.verdict.note})`);
+    let notified = 0;
+    h.store.subscribe(() => { notified++; });
+    const sweep = h.store.measureAll();
+    expect(h.store.snapshot().coverage.measuring === true && h.store.measureAll() === sweep, 'measure: 全ページ測定は多重に走らない');
+    await sweep;
+    const failed = judged(h.store, 12), failedJa = judged(h.store, 12, 'ja');
+    expect(failed.res.coverage.pending === 0 && failed.res.coverage.failed.join() === '11' && failed.res.coverage.measuring === false
+      && failed.verdict.level === 'incomplete' && failed.verdict.unverified === 1 && /Page\(s\) 11 could not be measured/.test(failed.verdict.note),
+      `measure: 測定に失敗したページは件数とページ番号を示し、合格にしない (got ${failed.verdict.level} / ${failed.verdict.note})`);
+    expect(/11 ページは測定できませんでした/.test(failedJa.verdict.note), 'measure: 日本語でも失敗ページを表示');
+    const mf = failed.res.findings.find((x) => x.id === 'measure-failed');
+    expect(mf?.severity === 'warning' && mf.pages.join() === '11' && !/vector only/.test(failed.res.findings.find((x) => x.id === 'dpi').detail),
+      'measure: 失敗ページは「画像なし」と区別して指摘する');
+    bothLocales(failed.res, DEFAULT_SETTINGS);
+    expect(notified >= 5, `measure: ページごとに変化を通知 (got ${notified})`);
+
+    const callsBefore = h.calls.length;
+    expect(await h.store.ensure(10) === false && h.calls.length === callsBefore, 'measure: 失敗したページは勝手に再試行しない');
+    h.fail.delete(11);
+    await h.store.measureAll();
+    const retried = judged(h.store, 12);
+    expect(retried.res.coverage.failed.length === 0 && retried.res.coverage.measured === 12 && retried.verdict.level !== 'incomplete',
+      `measure: 再試行で成功すれば判定が確定する (got ${retried.verdict.level})`);
+  }
+
+  // problems already found are reported together with what is still missing
+  {
+    const h = harness(12, { images: { 2: [lowRes(2)] } });
+    for (let i = 0; i < 8; i++) await h.store.ensure(i);
+    const { verdict } = judged(h.store, 12);
+    expect(verdict.level === 'fail' && verdict.errs > 0 && /4 of 12 pages not measured/.test(verdict.note),
+      'measure: 既に見つかったエラーと未測定の件数を併せて示す');
+  }
+
+  // the image list of a page could not be read / an image could not be sized
+  {
+    const store = createPageStore({
+      pageCount: 2, pixelBudget: 1e9,
+      render: async (p) => ({
+        canvas: { page: p }, scale: 1, pixels: 1, images: [],
+        imagesKnown: p !== 2, unresolved: p === 1 ? 3 : 0, tac: p === 2 ? null : { page: p, maxTac: 0, overLimitRatio: 0, evaluated: false },
+      }),
+    });
+    await store.ensure(0); await store.ensure(1);
+    const { res, verdict } = judged(store, 2);
+    expect(res.coverage.imagesUnknown.join() === '2' && res.coverage.unresolved === 3 && res.tac.length === 1
+      && verdict.level === 'incomplete' && verdict.unverified === 1 && /3 placed image\(s\) could not be measured/.test(verdict.note),
+      `measure: 画像抽出の失敗と未解決の画像は「画像なし」にせず、判定を保留する (got ${verdict.level} / ${verdict.note})`);
+    expect(res.findings.find((x) => x.id === 'img-unresolved')?.count === 3 && res.findings.find((x) => x.id === 'measure-failed')?.pages.join() === '2'
+      && !res.findings.some((x) => /vector only/.test(x.detail)),
+      'measure: 未解決の画像と画像抽出に失敗したページを個別に指摘する');
+    bothLocales(res, DEFAULT_SETTINGS);
+  }
+
+  // the preview cache is bounded; measurements are not, and never double
+  {
+    const h = harness(6, { budget: 300, images: { 1: [lowRes(1)], 5: [lowRes(5)] } });
+    h.store.pin([0]);
+    for (let i = 0; i < 5; i++) await h.store.ensure(i);
+    const cached = () => [0, 1, 2, 3, 4, 5].filter((i) => h.store.previews[i] !== undefined).map((i) => i + 1);
+    expect(cached().join() === '1,4,5' && h.released.join() === '2,3',
+      `cache: 画素数の上限を超えたら、表示中でない古いプレビューから解放する (got ${cached()} / released ${h.released})`);
+    const snap = h.store.snapshot();
+    expect(snap.coverage.measured === 5 && snap.images.length === 2 && snap.tac.find((t) => t.page === 2).heat === undefined && snap.tac.find((t) => t.page === 5).heat !== undefined,
+      'cache: 解放しても測定結果は残り、インキ量マップだけを手放す');
+    const callsBefore = h.calls.length;
+    expect(await h.store.ensure(1) === true && h.calls.length === callsBefore + 1 && h.store.previews[1].page === 2,
+      'cache: 解放したプレビューは必要になれば描画し直せる');
+    expect(h.store.snapshot().images.length === 2 && h.store.snapshot().coverage.measured === 5, 'cache: 再描画してもページの結果は置き換えで、二重に数えない');
+    // pages measured in the background do not push out what is on screen
+    h.store.pin([1]);
+    await h.store.measureAll();
+    expect(h.store.previews[1] !== undefined && h.store.snapshot().coverage.measured === 6 && cached().length <= 3,
+      `cache: 背景で測定したページが表示中のページを追い出さない (got ${cached()})`);
+  }
+
+  // a result of a file that was closed in the meantime is dropped
+  {
+    const h = harness(2, { hold: new Set([2]) });
+    await h.store.ensure(0);
+    let notified = 0;
+    h.store.subscribe(() => { notified++; });
+    const late = h.store.ensure(1);
+    await tick();
+    h.store.dispose();
+    h.open(2);
+    expect(await late === false && notified === 0 && h.released.join() === '2' && h.store.previews[1] === undefined,
+      'measure: 閉じたファイルの遅れて届いた結果は反映しない');
+  }
+}
+
+// ---------------- the worker's scan cache is dropped when the file is closed ----------------
+{
+  const replies = [];
+  let handler = null;
+  const prevSelf = globalThis.self;
+  globalThis.self = { addEventListener: (_type, fn) => { handler = fn; }, postMessage: (m) => replies.push(m) };
+  try {
+    await import('../lib/pdf/analysis.worker.ts');
+    const bytes = fx('good.pdf');
+    const send = (data) => { handler({ data }); return replies.at(-1); };
+    send({ id: 1, type: 'scan', buf: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength), key: 7 });
+    const hit = send({ id: 2, type: 'cached', key: 7 });
+    send({ id: 3, type: 'forget' });
+    const gone = send({ id: 4, type: 'cached', key: 7 });
+    expect(hit.ok && !!hit.result?.scan && gone.ok && gone.result === null, 'worker: ファイルを閉じると、保持していたスキャン結果を破棄する');
+  } finally {
+    globalThis.self = prevSelf;
+  }
+}
+
+// ---------------- the served pdf.js worker is the installed one ----------------
+{
+  const { existsSync } = await import('node:fs');
+  const served = join(root, 'public/pdfjs/pdf.worker.min.mjs');
+  const installed = join(root, 'node_modules/pdfjs-dist/legacy/build/pdf.worker.min.mjs');
+  expect(existsSync(served) && Buffer.compare(readFileSync(served), readFileSync(installed)) === 0,
+    'pdf.js: 配信するワーカーがインストール済みの pdfjs-dist と同一');
+}
+
 console.log(failed ? '\nUNIT TEST FAILED' : '\nUNIT TEST PASSED');
 process.exit(failed ? 1 : 0);

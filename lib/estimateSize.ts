@@ -35,6 +35,7 @@ export interface PrecheckInfo {
     width: number;
     height: number;
     dpi: number | null;
+    dpiXY?: { x: number; y: number };  // stated per axis when they differ
     colorSpace: string;
     hasAlpha: boolean;
   };
@@ -111,7 +112,10 @@ export function precheckFile(bytes: Uint8Array, bleedMm = 3, onScan?: (b: ScanBu
       const cropBox = first ? first.crop : raw.boxes.crop[0];
       const artBox = first ? first.art : raw.boxes.art[0];
 
-      let size = sizeFromBoxes(trim, media, bleedMm);
+      // boxes are in user-space units; one unit is /UserUnit points on paper
+      const uu = first?.userUnit ?? 1;
+      const pt = (b: number[] | undefined) => (b && uu !== 1 ? b.map((v) => v * uu) : b);
+      let size = sizeFromBoxes(pt(trim), pt(media), bleedMm);
       // Large-format recovery: PDF pages are capped at 14400pt (5080mm); when a
       // box hits that ceiling, Illustrator's true artboard size (from XMP) is the
       // real finished size, so prefer it over the clamped box.
@@ -136,7 +140,7 @@ export function precheckFile(bytes: Uint8Array, bleedMm = 3, onScan?: (b: ScanBu
         measuredBleed = r1(Math.max(0, Math.min(
           trim[0] - outer[0], outer[2] - trim[2],
           trim[1] - outer[1], outer[3] - trim[3],
-        ) * MM_PER_PT));
+        ) * uu * MM_PER_PT));
       }
 
       const pageCount = raw.pages?.length ?? null;
@@ -205,6 +209,7 @@ export function precheckFile(bytes: Uint8Array, bleedMm = 3, onScan?: (b: ScanBu
         width: info.width,
         height: info.height,
         dpi: info.embeddedDpi,
+        dpiXY: info.embeddedDpiXY,
         colorSpace: info.colorSpace.toUpperCase(),
         hasAlpha: info.hasAlpha,
       },

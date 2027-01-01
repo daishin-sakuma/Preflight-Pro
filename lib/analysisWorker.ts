@@ -108,6 +108,15 @@ async function cachedScan(key: number): Promise<ScanBundle | null> {
   }
 }
 
+// The file was closed: drop the scan the worker keeps of it. (No worker, no
+// cache — nothing to do; a worker that has died took its cache with it.)
+export function forgetScan(): void {
+  if (!worker) return;
+  const id = ++reqId;
+  pending.set(id, { resolve: () => {}, reject: () => {} });
+  try { worker.postMessage({ id, type: 'forget' }); } catch { pending.delete(id); }
+}
+
 async function offThread<T>(
   type: 'scan' | 'precheck', bytes: Uint8Array, own: boolean, bleedMm: number | undefined, key: number | undefined,
   onMainThread: (b: Uint8Array) => Promise<T>,

@@ -4,20 +4,28 @@
 //  - renders page previews (also used for pixel TAC analysis)
 //  - walks the operator list to compute effective DPI of every placed image
 //    (tracking the CTM through save/restore/transform/form-xobjects)
-//  - pages beyond the initial analysis window render on demand (ensurePage)
+//  - the first pages are rendered and measured up front, the rest afterwards
+//    (lib/pdf/pageStore.ts keeps the state of every page)
 //
 // Geometry leaves this module in DISPLAY space: pdf.js renders a page turned
 // by its /Rotate, so the page boxes, image rects and problem markers of a
 // rotated page are turned the same way here, once. Everything downstream
 // (overlays, trim crop, 3D texture) then lines up with the rendered canvas
 // without knowing about rotation.
+//
+// Lengths leave this module in POINTS ON PAPER. A page may set /UserUnit, the
+// size of one user-space unit in 1/72 inch: its boxes, placed sizes and
+// marker positions are multiplied by it here, once. pdf.js applies the same
+// factor when it renders (its viewport scale is px per point), so a render
+// scale computed from the page size in points is used as it is.
 
 import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs';
-import type { PlacedImage, PageGeom, TacResult, ContentStats, PdfScan } from '../types.ts';
-import { MM_PER_PT } from '../types.ts';
+import type { AnalysisResult, PlacedImage, PageGeom, TacResult, ContentStats, PdfScan } from '../types.ts';
 import { scanPdfOffThread } from '../analysisWorker.ts';
 import { analyzeTac, type TacRegion } from '../tac.ts';
 import { displayMapper, type Box } from './geometry.ts';
+import { placedImages } from './placedImages.ts';
+import { createPageStore, type RenderedPage } from './pageStore.ts';
 import { L, lt, type LText } from '../i18n.ts';
 
 // Everything pdf.js loads at run time is served from this origin
@@ -45,19 +53,17 @@ export function openPdf(data: Uint8Array) {
   });
 }
 
-type Mat = [number, number, number, number, number, number];
-const IDENT: Mat = [1, 0, 0, 1, 0, 0];
-function mul(m: Mat, n: Mat): Mat {
-  // returns m applied then n (n ∘ m), PDF convention: cm concatenates left
-  return [
-    m[0] * n[0] + m[1] * n[2],
-    m[0] * n[1] + m[1] * n[3],
-    m[2] * n[0] + m[3] * n[2],
-    m[2] * n[1] + m[3] * n[3],
-    m[4] * n[0] + m[5] * n[2] + n[4],
-    m[4] * n[1] + m[5] * n[3] + n[5],
-  ];
-}
+// Pages rendered and measured before the result is shown. The rest follow
+// afterwards (see measureAll), so a long document does not keep the user
+// waiting for its first result.
+export const INITIAL_PAGES = 8;
+
+// Rendered previews are a cache with a pixel budget (a 2200px A4 page is about
+// 3.4 megapixels = 14 MiB of canvas, and its ink map can take as much again).
+// This holds the first pages of an ordinary document and the pages on screen.
+const PREVIEW_PIXEL_BUDGET = 36_000_000;
+// one page never takes more than this, whatever its size
+const MAX_PAGE_PIXELS = 16_000_000;
 
 export interface PdfAnalysis {
   pageCount: number;
@@ -67,12 +73,17 @@ export interface PdfAnalysis {
   content: ContentStats;
   images: PlacedImage[];
   tac: TacResult[];
+  coverage: NonNullable<AnalysisResult['coverage']>;
   previews: HTMLCanvasElement[];
   renderScale: number;         // px per pt of the first analyzed page
   renderScales: number[];      // per-page px-per-pt (mixed page sizes differ)
   notes: LText[];
   renderPage: (pageIdx: number, scale: number) => Promise<HTMLCanvasElement | null>;
-  ensurePage: (pageIdx: number) => Promise<boolean>;
+  ensurePage: NonNullable<AnalysisResult['ensurePage']>;
+  measurement: NonNullable<AnalysisResult['measurement']>;
+  subscribe: NonNullable<AnalysisResult['subscribe']>;
+  measureAll: NonNullable<AnalysisResult['measureAll']>;
+  pinPages: NonNullable<AnalysisResult['pinPages']>;
   dispose: () => void;
 }
 
@@ -80,6 +91,17 @@ function pickBox(list: number[][], pageIdx: number): Box | undefined {
   if (!list.length) return undefined;
   const b = list.length > pageIdx ? list[pageIdx] : list[0];
   return [b[0], b[1], b[2], b[3]];
+}
+
+// Render scale (px per pt) for a page: ~2200px on the long edge regardless of
+// page size, so small pages (business cards etc.) render at high scale and
+// stay sharp when the preview stage displays them large / zoomed — capped at
+// 10x for tiny pages, and by a pixel ceiling for very large ones.
+export function previewScale(widthPt: number, heightPt: number): number {
+  const longEdge = Math.max(widthPt, heightPt, 1);
+  const scale = Math.min(10, Math.max(0.5, 2200 / longEdge));
+  const area = Math.max(1, widthPt * heightPt);
+  return Math.min(scale, Math.sqrt(MAX_PAGE_PIXELS / area));
 }
 
 export async function analyzePdf(
@@ -108,14 +130,28 @@ export async function analyzePdf(
   // `bytes` is not needed again, so pdf.js takes the buffer itself (no extra
   // copy of a possibly huge file).
   const task = openPdf(bytes);
+  try {
+    return await analyzeOpened(task, bundle, content, notes, tacLimit, onProgress);
+  } catch (e) {
+    // whatever went wrong after the document was opened, its worker-side data
+    // must not outlive this call
+    task.destroy().catch(() => {});
+    throw e;
+  }
+}
+
+async function analyzeOpened(
+  task: ReturnType<typeof openPdf>,
+  bundle: Awaited<ReturnType<typeof scanPdfOffThread>>,
+  content: ContentStats,
+  notes: LText[],
+  tacLimit: number,
+  onProgress?: (msg: string) => void,
+): Promise<PdfAnalysis> {
   const doc = await task.promise;
   const pageCount = doc.numPages;
 
   const pages: PageGeom[] = [];
-  const images: PlacedImage[] = [];
-  const tac: TacResult[] = [];
-  const previews: HTMLCanvasElement[] = [];
-  const renderScales: number[] = [];
 
   // Boxes per page come from the scanner's walk of the page tree (document
   // order, inheritance resolved). If that walk failed or disagrees with pdf.js
@@ -129,6 +165,7 @@ export async function analyzePdf(
   }
   const asBox = (b: number[] | undefined): Box | undefined => (b ? [b[0], b[1], b[2], b[3]] : undefined);
   const mappers: ReturnType<typeof displayMapper>[] = [];
+  const units: number[] = [];
 
   // page geometry for every page (cheap — no rendering)
   for (let p = 1; p <= pageCount; p++) {
@@ -136,7 +173,10 @@ export async function analyzePdf(
     const v = page.view as number[]; // crop ∩ media, unrotated
     const view: Box = [v[0], v[1], v[2], v[3]];
     const rot = (((page.rotate ?? 0) % 360) + 360) % 360;
-    const map = displayMapper(rot % 90 === 0 ? rot : 0, view);
+    // points per user-space unit — the factor pdf.js itself renders with
+    const uu = typeof page.userUnit === 'number' && page.userUnit > 0 ? page.userUnit : 1;
+    units.push(uu);
+    const map = displayMapper(rot % 90 === 0 ? rot : 0, view, uu);
     mappers.push(map);
     const sp = scanned?.[p - 1];
     const raw = sp
@@ -150,6 +190,7 @@ export async function analyzePdf(
     pages.push({
       page: p,
       rotate: rot,
+      userUnit: uu !== 1 ? uu : undefined,
       viewBoxPt: map.viewBox,
       mediaBoxPt: map.box(raw.media ?? view),
       trimBoxPt: turn(raw.trim),
@@ -162,6 +203,7 @@ export async function analyzePdf(
   }
 
   // problem locations found by the content scan: turn those on rotated pages
+  // (and bring them from user-space units to points)
   for (const m of content.markers) {
     const map = mappers[m.page - 1];
     if (map) m.rectPt = map.rect(m.rectPt);
@@ -176,17 +218,13 @@ export async function analyzePdf(
   }
 
   // Render + pixel-analyze one page: preview canvas, TAC heat, effective DPI
-  // of placed images. Used for the initial window and for on-demand pages.
-  const renderAnalyzePage = async (p: number) => {
+  // of placed images. Nothing is stored here — the page store commits the
+  // returned preview and measurement together.
+  const renderAnalyzePage = async (p: number): Promise<RenderedPage<HTMLCanvasElement>> => {
     const page = await doc.getPage(p);
     const geom = pages[p - 1];
 
-    // Target ~2200px on the long edge regardless of page size, so small pages
-    // (business cards etc.) render at high scale and stay sharp when the
-    // preview stage displays them large / zoomed. Cap at 10x for tiny pages.
-    const longEdge = Math.max(geom.widthPt, geom.heightPt);
-    const scale = Math.min(10, Math.max(0.5, 2200 / longEdge));
-    renderScales[p - 1] = scale;
+    const scale = previewScale(geom.widthPt, geom.heightPt);
     const viewport = page.getViewport({ scale });
     const canvas = document.createElement('canvas');
     canvas.width = Math.ceil(viewport.width);
@@ -197,82 +235,25 @@ export async function analyzePdf(
     // canvas: null = draw with exactly this context (it was created with
     // willReadFrequently for the pixel read-back below)
     await page.render({ canvas: null, canvasContext: ctx, viewport }).promise;
-    previews[p - 1] = canvas;
 
     // ---- effective DPI of placed images via operator list ----
-    const pageImages: PlacedImage[] = [];
+    // A page whose image list cannot be read is still shown, but it is
+    // recorded as such: "no images found" would be a false statement.
+    let pageImages: PlacedImage[] = [];
     let imagesKnown = true;
+    let unresolved = 0;
     try {
       const ops = await page.getOperatorList();
-      let ctm: Mat = IDENT;
-      const stack: Mat[] = [];
-      for (let i = 0; i < ops.fnArray.length; i++) {
-        const fn = ops.fnArray[i];
-        const args = ops.argsArray[i];
-        switch (fn) {
-          case pdfjs.OPS.save: stack.push(ctm); break;
-          case pdfjs.OPS.restore: ctm = stack.pop() ?? IDENT; break;
-          case pdfjs.OPS.transform:
-            ctm = mul(args as Mat, ctm);
-            break;
-          case pdfjs.OPS.paintFormXObjectBegin: {
-            stack.push(ctm);
-            const m = (args?.[0] ?? null) as Mat | null;
-            if (m) ctm = mul(m, ctm);
-            break;
-          }
-          case pdfjs.OPS.paintFormXObjectEnd:
-            ctm = stack.pop() ?? IDENT;
-            break;
-          case pdfjs.OPS.paintImageXObject:
-          case pdfjs.OPS.paintInlineImageXObject:
-          case pdfjs.OPS.paintImageMaskXObject: {
-            let pw = 0, ph = 0;
-            if (fn === pdfjs.OPS.paintImageXObject) {
-              const id = args[0] as string;
-              try {
-                const obj: any = page.objs.has(id) ? page.objs.get(id) : null;
-                if (obj) { pw = obj.width; ph = obj.height; }
-              } catch { /* unresolved */ }
-              if (!pw && typeof args[1] === 'number') { pw = args[1]; ph = args[2]; }
-            } else {
-              const obj: any = args[0];
-              if (obj) { pw = obj.width ?? 0; ph = obj.height ?? 0; }
-            }
-            if (!pw || !ph) break;
-            // image unit square -> page space
-            const wPt = Math.hypot(ctm[0], ctm[1]);
-            const hPt = Math.hypot(ctm[2], ctm[3]);
-            if (wPt < 1 || hPt < 1) break;
-            const dpiX = pw / (wPt / 72);
-            const dpiY = ph / (hPt / 72);
-            const xs = [ctm[4], ctm[0] + ctm[4], ctm[2] + ctm[4], ctm[0] + ctm[2] + ctm[4]];
-            const ys = [ctm[5], ctm[1] + ctm[5], ctm[3] + ctm[5], ctm[1] + ctm[3] + ctm[5]];
-            pageImages.push({
-              page: p,
-              pxWidth: pw,
-              pxHeight: ph,
-              printWidthMm: wPt * MM_PER_PT,
-              printHeightMm: hPt * MM_PER_PT,
-              effectiveDpi: Math.round(Math.min(dpiX, dpiY)),
-              rectPt: mappers[p - 1].rect({
-                x: Math.min(...xs), y: Math.min(...ys),
-                w: Math.max(...xs) - Math.min(...xs),
-                h: Math.max(...ys) - Math.min(...ys),
-              }),
-              mask: fn === pdfjs.OPS.paintImageMaskXObject || undefined,
-            });
-            break;
-          }
-          default: break;
-        }
-      }
-    } catch (e) {
+      const found = placedImages(ops, pdfjs.OPS, (id) => {
+        const obj = page.objs.has(id) ? page.objs.get(id) : null;
+        return obj ? { width: obj.width, height: obj.height } : null;
+      }, { page: p, unit: units[p - 1], toDisplay: mappers[p - 1].rect });
+      pageImages = found.images;
+      unresolved = found.unresolved;
+    } catch {
       imagesKnown = false;
-      const why = String(e).slice(0, 80);
-      notes.push(lt(`Skipped image analysis on page ${p} (${why})`, `${p} ページ目の画像解析をスキップしました (${why})`));
+      pageImages = [];
     }
-    images.push(...pageImages);
 
     // ---- estimated TAC of the raster areas ----
     // Only where placed images are: vector fills and text are judged exactly
@@ -288,44 +269,39 @@ export async function analyzePdf(
         w: im.rectPt!.w * scale,
         h: im.rectPt!.h * scale,
       }));
-    if (imagesKnown) tac.push(analyzeTac(canvas, p, tacLimit, regions));
+    return {
+      canvas, scale,
+      pixels: canvas.width * canvas.height,
+      images: pageImages, imagesKnown, unresolved,
+      tac: imagesKnown ? analyzeTac(canvas, p, tacLimit, regions) : null,
+    };
   };
 
-  const maxAnalyzePages = Math.min(pageCount, 8);
-  if (pageCount > maxAnalyzePages) {
-    notes.push(lt(
-      `Many pages: image resolution and estimated ink coverage are measured on the first ${maxAnalyzePages} pages up front. ` +
-      'Later pages are measured when you open them in the preview, and their results are added to the findings at that point. ' +
-      'Color mode, overprint, fonts, bleed and line widths already cover every page.',
-      `ページ数が多いため、画像解像度とインキ量の推定は最初の ${maxAnalyzePages} ページを先に測定しています。` +
-      '以降のページはプレビューで開いた時点で測定し、その結果を判定に加えます。' +
-      'カラーモード・オーバープリント・フォント・塗り足し・線幅は、すでに全ページが対象です。',
-    ));
-  }
-  for (let p = 1; p <= maxAnalyzePages; p++) {
-    onProgress?.(L(`Rendering page ${p}/${maxAnalyzePages}…`, `ページを描画しています ${p}/${maxAnalyzePages}…`));
-    await renderAnalyzePage(p);
-  }
+  const store = createPageStore<HTMLCanvasElement>({
+    pageCount,
+    render: renderAnalyzePage,
+    // a canvas keeps its pixels until collected; shrinking it frees them now
+    release: (c) => { c.width = 0; c.height = 0; },
+    pixelBudget: PREVIEW_PIXEL_BUDGET,
+    // let input and painting in between the pages of a long document
+    pause: () => new Promise((resolve) => setTimeout(resolve, 0)),
+  });
 
-  // On-demand rendering for pages beyond the initial window (deduped).
-  const pendingPages = new Map<number, Promise<boolean>>();
-  const ensurePage = (pageIdx: number): Promise<boolean> => {
-    const p = pageIdx + 1;
-    if (p < 1 || p > pageCount) return Promise.resolve(false);
-    if (previews[p - 1]) return Promise.resolve(true);
-    let job = pendingPages.get(p);
-    if (!job) {
-      job = renderAnalyzePage(p)
-        .then(() => true)
-        .catch(() => false)
-        .finally(() => { pendingPages.delete(p); });
-      pendingPages.set(p, job);
-    }
-    return job;
-  };
+  const initial = Math.min(pageCount, INITIAL_PAGES);
+  let rendered = 0;
+  for (let p = 1; p <= initial; p++) {
+    onProgress?.(L(`Rendering page ${p}/${initial}…`, `ページを描画しています ${p}/${initial}…`));
+    if (await store.ensure(p - 1)) rendered++;
+  }
+  // nothing could be drawn at all: the file is unusable here, say so now
+  // (single failed pages are carried in the result instead)
+  if (initial > 0 && rendered === 0) {
+    throw new Error(L('None of the pages could be rendered.', 'どのページも描画できませんでした。'));
+  }
 
   // keep `doc` alive so the 2D view can re-render the current page at higher
   // resolution on deep zoom (avoids upscaling a fixed bitmap = jagged/blurry).
+  // `scale` is px per point; pdf.js multiplies in the page's UserUnit itself.
   const renderPage = async (pageIdx: number, scale: number): Promise<HTMLCanvasElement | null> => {
     if (pageIdx < 0 || pageIdx >= pageCount) return null;
     try {
@@ -343,14 +319,26 @@ export async function analyzePdf(
       return null;
     }
   };
-  const dispose = () => { task.destroy().catch(() => {}); };
+  const dispose = () => {
+    store.dispose();
+    task.destroy().catch(() => {});
+  };
 
+  const first = store.snapshot();
   return {
     pageCount, pages,
     scan: bundle.scan,
     aiArtboard: bundle.aiArtboard,
-    content, images, tac, previews,
-    renderScale: renderScales[0] ?? 1, renderScales, notes,
-    renderPage, ensurePage, dispose,
+    content,
+    images: first.images, tac: first.tac, coverage: first.coverage,
+    previews: store.previews,
+    renderScale: store.scales[0] ?? 1, renderScales: store.scales, notes,
+    renderPage,
+    ensurePage: store.ensure,
+    measurement: store.snapshot,
+    subscribe: store.subscribe,
+    measureAll: store.measureAll,
+    pinPages: store.pin,
+    dispose,
   };
 }

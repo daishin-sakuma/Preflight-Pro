@@ -96,6 +96,10 @@ export interface CmykUsage {
 export interface PageGeom {
   page: number;
   rotate?: number;       // the page's /Rotate (0 / 90 / 180 / 270), informational
+  // the page's /UserUnit when it is not 1: the boxes below are already in
+  // points (user-space units × UserUnit), this is kept for limits that are
+  // defined in user space (the 14400-unit page ceiling)
+  userUnit?: number;
   viewBoxPt?: [number, number, number, number]; // pdf.js render basis (crop)
   mediaBoxPt: [number, number, number, number];
   trimBoxPt?: [number, number, number, number];
@@ -151,13 +155,38 @@ export interface TacResult {
   evaluated?: boolean;    // false when the page had no raster area to estimate
 }
 
+// How much of a PDF has been measured page by page. Image resolution and the
+// ink estimate come from rendering each page, which is done for the first
+// pages up front and for the rest afterwards — until every page is in, the
+// file has no overall verdict (see lib/verdict.ts).
+export interface MeasureCoverage {
+  total: number;              // pages in the document
+  measured: number;           // rendered and measured
+  pending: number;            // not measured yet
+  failed: number[];           // pages that could not be rendered
+  imagesUnknown: number[];    // measured pages whose image list could not be read
+  unresolved: number;         // placed images whose pixel size could not be read
+  unresolvedPages: number[];  // … and the pages they are on
+  measuring: boolean;         // the remaining pages are being measured right now
+}
+
 export interface ImageFileInfo {
   format: 'png' | 'jpeg';
   width: number;
   height: number;
   colorSpace: 'rgb' | 'cmyk' | 'gray' | 'palette' | 'unknown';
+  // the file carries transparency information: an alpha channel, or a tRNS
+  // chunk that makes a palette entry / one colour transparent. Whether any
+  // pixel really is transparent is a separate question (alphaUsed).
   hasAlpha: boolean;
+  alphaSource?: 'channel' | 'palette' | 'color-key';
+  // set once the pixels were decoded: true = transparent pixels were found,
+  // false = none in the decoded image (undefined: not determined)
+  alphaUsed?: boolean;
+  // resolution stated in the metadata; null when absent, or when the X and Y
+  // values differ (then embeddedDpiXY holds both — no single size follows)
   embeddedDpi: number | null;
+  embeddedDpiXY?: { x: number; y: number };
   hasIccProfile: boolean;
   iccName?: string | null;
   // JPEG: Adobe APP14 marker present (Adobe CMYK JPEGs store inverted samples)
@@ -175,7 +204,10 @@ export interface AnalysisResult {
   images: PlacedImage[];
   tac: TacResult[];
   imageInfo?: ImageFileInfo;
-  previews: HTMLCanvasElement[];   // rendered page previews (index = page-1)
+  // rendered page previews (index = page-1). For a PDF this is a cache: an
+  // entry is missing while the page is not rendered, or after it was dropped
+  // to save memory — ask for it with ensurePage.
+  previews: HTMLCanvasElement[];
   renderScale: number;             // px per pt of previews (first analyzed page)
   // per-page px-per-pt: pages render at ~2200px on the long edge, so documents
   // with mixed page sizes get a different scale per page
@@ -189,11 +221,24 @@ export interface AnalysisResult {
   findings: Finding[];
   notes: LText[];                  // non-blocking analysis notes (both languages)
   markers: Marker[];               // all locatable problem spots (2D preview)
+  // PDF only: per-page measurement state behind `images` / `tac` (absent for
+  // an image file, which is measured whole)
+  coverage?: MeasureCoverage;
+  // PDF only: the current images / tac / coverage. `evaluate` (lib/analyze.ts)
+  // takes a fresh one, so a result object never changes after it was made.
+  measurement?: () => Pick<AnalysisResult, 'images' | 'tac' | 'coverage'>;
+  // called whenever a page was measured or failed, whichever page is shown
+  subscribe?: (fn: () => void) => () => void;
+  // measure every page not measured yet (retries the ones that failed)
+  measureAll?: () => Promise<void>;
+  // pages on screen — their previews stay in the cache
+  pinPages?: (pageIdxs: number[]) => void;
   // re-render a page at an arbitrary scale (px per pt) for crisp deep zoom (PDF only)
   renderPage?: (pageIdx: number, scale: number) => Promise<HTMLCanvasElement | null>;
-  // render/analyze a page beyond the initially analyzed window on demand (PDF
-  // only); resolves true once the page's preview is available
-  ensurePage?: (pageIdx: number) => Promise<boolean>;
+  // make a page's preview available, rendering (and measuring) it when needed
+  // (PDF only); resolves true once it is. A page that failed before is only
+  // tried again with `retry`.
+  ensurePage?: (pageIdx: number, opts?: { retry?: boolean }) => Promise<boolean>;
   dispose?: () => void;            // release the retained pdf.js document
 }
 

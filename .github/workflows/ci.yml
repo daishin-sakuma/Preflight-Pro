@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      # a clean install from the lockfile; postinstall copies the pdf.js worker
+      - run: npm ci
+      - run: npx tsc --noEmit
+      # analysis engine, incl. "the served pdf.js worker is the installed one"
+      - run: npm test
+      # static export, then what was written to out/
+      - run: npm run build
+      - run: npm run test:seo
+      # the export served with the vercel.json headers (CSP violations,
+      # requests to other origins, served headers)
+      - run: npx playwright install --with-deps chromium
+      - run: node test/smoke.mjs --export

@@ -58,22 +58,30 @@ export function analyzeTac(
   regions?: TacRegion[],
 ): TacResult {
   const { width, height } = canvas;
-  if (regions && regions.length === 0) {
-    return { page, maxTac: 0, overLimitRatio: 0, evaluated: false };
-  }
-  const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
-  const d = ctx.getImageData(0, 0, width, height).data;
 
-  // coverage mask: 1 where a pixel lies inside any region
+  // coverage mask: 1 where a pixel lies inside any region. Every side of a
+  // rectangle is clamped to the canvas first — a rectangle hanging off an edge
+  // counts only for the part on the page, and one lying outside it entirely
+  // covers nothing. (An unclamped negative right edge would be read by
+  // Uint8Array.fill as an offset from the END of the mask.)
   let mask: Uint8Array | null = null;
   if (regions) {
-    mask = new Uint8Array(width * height);
+    let covered = 0;
+    const clamp = (v: number, max: number) => (v > 0 ? (v < max ? v : max) : 0); // NaN → 0
     for (const r of regions) {
-      const x0 = Math.max(0, Math.floor(r.x)), y0 = Math.max(0, Math.floor(r.y));
-      const x1 = Math.min(width, Math.ceil(r.x + r.w)), y1 = Math.min(height, Math.ceil(r.y + r.h));
+      const x0 = clamp(Math.floor(r.x), width), y0 = clamp(Math.floor(r.y), height);
+      const x1 = clamp(Math.ceil(r.x + r.w), width), y1 = clamp(Math.ceil(r.y + r.h), height);
+      if (x1 <= x0 || y1 <= y0) continue;
+      mask ??= new Uint8Array(width * height);
       for (let y = y0; y < y1; y++) mask.fill(1, y * width + x0, y * width + x1);
+      covered += (x1 - x0) * (y1 - y0);
     }
+    // no regions, or none of them on the page: nothing was measured
+    if (!mask || covered === 0) return { page, maxTac: 0, overLimitRatio: 0, evaluated: false };
   }
+
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
+  const d = ctx.getImageData(0, 0, width, height).data;
 
   let heat: ImageData | null = null;
   let maxTac = 0;

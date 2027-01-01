@@ -2,7 +2,7 @@
 // evaluated against the selected print settings.
 
 import type { AnalysisResult, Finding, PageGeom, Settings, Severity } from './types.ts';
-import { MM_PER_PT, designScale, isLowRes, realDpi as realDpiOf } from './types.ts';
+import { MM_PER_PT, designScale, formatPages, isLowRes, realDpi as realDpiOf } from './types.ts';
 import { paperSizeMm } from './presets.ts';
 import { L, tx } from './i18n.ts';
 
@@ -89,7 +89,8 @@ export function runChecks(a: AnalysisResult, s: Settings): Finding[] {
         // Illustrator clamps the page boxes and records the true artboard size
         // in XMP. When a box hits that ceiling and the artboard is larger, the
         // clamped TrimBox is not the real finished size — use the artboard.
-        const PDF_MAX_PT = 14400;
+        // (the ceiling is 14400 user-space units; the boxes here are in points)
+        const PDF_MAX_PT = 14400 * (pg.userUnit ?? 1);
         const clamped = ([pg.mediaBoxPt, t, pg.bleedBoxPt, pg.cropBoxPt, pg.artBoxPt] as (number[] | undefined)[])
           .some((b) => !!b && (b[2] >= PDF_MAX_PT - 1 || b[3] >= PDF_MAX_PT - 1));
         let recovered = false;
@@ -318,9 +319,26 @@ export function runChecks(a: AnalysisResult, s: Settings): Finding[] {
           `${info.iccName ? `プロファイル: ${info.iccName}。` : ''}印刷所のワークフローによっては破棄されることがあります。Japan Color 2001 Coated (または同等のもの) を基準に作成するのが一般的です。`)));
     }
     if (info.hasAlpha) {
-      out.push(f('img-alpha', 'color', 'warning', L('Transparency (alpha) present', '透明 (アルファ) あり'),
-        L('Transparent areas print as white or an undefined color. Add a background and flatten.',
-          '透明部分は白、または意図しない色で印刷されます。背景を敷いて統合してください。')));
+      // worded to match what was actually established: transparent pixels
+      // seen / none in the decoded image / only the file's declaration known
+      const how = info.alphaSource === 'palette'
+        ? L('a transparent palette entry (tRNS)', '透明なパレット色 (tRNS)')
+        : info.alphaSource === 'color-key'
+          ? L('a transparent color key (tRNS)', '透明色の指定 (tRNS)')
+          : L('an alpha channel', 'アルファチャンネル');
+      if (info.alphaUsed === false) {
+        out.push(f('img-alpha', 'color', 'info', L('Transparency data present, no transparent pixels', '透明情報はあるが、透明な画素なし'),
+          L(`The file carries ${how}, but no transparent pixels were found in the decoded image (checked at preview resolution). Exporting without transparency avoids surprises at the shop.`,
+            `ファイルには${how}がありますが、デコードした画像に透明な画素は見つかりませんでした (プレビュー解像度で確認)。透明なしで書き出しておくと、印刷所での思わぬ変化を避けられます。`)));
+      } else if (info.alphaUsed) {
+        out.push(f('img-alpha', 'color', 'warning', L('Transparency (alpha) present', '透明 (アルファ) あり'),
+          L(`The image has transparent pixels (${how}). Transparent areas print as white or an undefined color. Add a background and flatten.`,
+            `透明な画素があります (${how})。透明部分は白、または意図しない色で印刷されます。背景を敷いて統合してください。`)));
+      } else {
+        out.push(f('img-alpha', 'color', 'warning', L('Transparency data present', '透明情報あり'),
+          L(`The file carries ${how}. The pixels could not be decoded here, so whether any of them is actually transparent is unconfirmed. Transparent areas print as white or an undefined color — add a background and flatten.`,
+            `ファイルに${how}があります。ここでは画素をデコードできなかったため、実際に透明な画素があるかは未確認です。透明部分は白、または意図しない色で印刷されるため、背景を敷いて統合してください。`)));
+      }
     }
   }
 
@@ -453,14 +471,20 @@ export function runChecks(a: AnalysisResult, s: Settings): Finding[] {
   // 4. Resolution
   // =====================================================================
   if (a.kind === 'pdf') {
-    // Images are measured when a page is rendered. On a long document only the
-    // first pages are rendered up front, so a clean result is stated for the
-    // pages it actually covers — never as a verdict on the whole file.
-    const measured = a.previews.filter(Boolean).length;
-    const partial = measured > 0 && measured < a.pageCount;
-    const coverage = partial
-      ? L(` Measured on ${measured} of ${a.pageCount} pages so far — the remaining pages are measured when you open them in the preview.`,
-        ` 現時点で測定済みなのは ${a.pageCount} ページ中 ${measured} ページです。残りのページは、プレビューで開いた時点で測定します。`)
+    // Images are measured when a page is rendered — the first pages up front,
+    // the rest afterwards. A clean result is therefore stated only for the
+    // pages it covers, and only once every page was measured does it become a
+    // statement about the whole file. Pages that could not be measured, and
+    // images whose size could not be read, are findings of their own: they are
+    // not the same as "no images".
+    const cov = a.coverage;
+    const pendingN = cov?.pending ?? 0;
+    const blind = cov ? [...new Set([...cov.failed, ...cov.imagesUnknown])].sort((x, y) => x - y) : [];
+    const unresolved = cov?.unresolved ?? 0;
+    const partial = pendingN > 0 || blind.length > 0 || unresolved > 0;
+    const coverage = cov && pendingN > 0
+      ? L(` Measured on ${cov.measured} of ${cov.total} pages so far.`,
+        `現時点で測定済みなのは ${cov.total} ページ中 ${cov.measured} ページです。`)
       : '';
     if (a.images.length > 0) {
       // real effective dpi drops by the scale factor when the file is enlarged
@@ -485,8 +509,30 @@ export function runChecks(a: AnalysisResult, s: Settings): Finding[] {
       }
     } else {
       out.push(f('dpi', 'resolution', 'info',
-        partial ? L('No placed images on the pages measured', '測定済みのページに配置画像なし') : L('No placed images', '配置画像なし'),
-        L(`No raster images were detected (vector only).${coverage}`, `ラスター画像は検出されませんでした (ベクターのみ)。${coverage}`)));
+        partial ? L('No placed images found on the pages measured', '測定済みのページでは配置画像が見つかっていません') : L('No placed images', '配置画像なし'),
+        partial
+          ? L(`No raster images were found on the pages measured so far.${coverage}`, `これまでに測定したページでは、ラスター画像は見つかっていません。${coverage}`)
+          : L('No raster images were detected (vector only).', 'ラスター画像は検出されませんでした (ベクターのみ)。')));
+    }
+    if (cov && pendingN > 0) {
+      out.push(f('measure-pending', 'resolution', 'info',
+        L(`${pendingN} page(s) not measured yet`, `未測定のページ ${pendingN} ページ`),
+        L(`Image resolution and the ink estimate of placed images are measured by rendering each page; ${cov.measured} of ${cov.total} pages are done. Until the rest are measured this file has no overall verdict. Color mode, overprint, fonts, bleed and line widths already cover every page.`,
+          `画像解像度と配置画像のインキ量の推定は、ページを 1 枚ずつ描画して測定します。${cov.total} ページ中 ${cov.measured} ページが測定済みです。残りを測定するまで、このファイル全体の合否は確定しません。カラーモード・オーバープリント・フォント・塗り足し・線幅は、すでに全ページが対象です。`)));
+    }
+    if (blind.length > 0) {
+      out.push(f('measure-failed', 'resolution', 'warning',
+        L(`${blind.length} page(s) could not be measured`, `測定できなかったページ ${blind.length} ページ`),
+        L(`Page(s) ${formatPages(blind)} could not be rendered, or the list of placed images there could not be read, so image resolution and the ink estimate there are unverified — this is not the same as “no images”. Try measuring again; if it keeps failing, check those pages in the source application.`,
+          `${formatPages(blind)} ページは、描画できなかったか、配置画像の一覧を読み取れなかったため、画像解像度とインキ量の推定を確認できていません (「画像なし」という意味ではありません)。もう一度測定してください。繰り返し失敗する場合は、該当ページを元のアプリケーションで確認してください。`),
+        { count: blind.length, pages: blind }));
+    }
+    if (cov && unresolved > 0) {
+      out.push(f('img-unresolved', 'resolution', 'warning',
+        L(`${unresolved} placed image(s) could not be measured`, `測定できなかった配置画像 ${unresolved} 点`),
+        L(`The pixel size of ${unresolved} placed image(s) on page(s) ${formatPages(cov.unresolvedPages)} could not be read, so their effective resolution is unknown and they are not included in the result above. Check those images in the source application.`,
+          `${formatPages(cov.unresolvedPages)} ページにある配置画像 ${unresolved} 点のピクセル数を読み取れなかったため、実効解像度が分かりません。上の結果には含まれていません。該当する画像を元のアプリケーションで確認してください。`),
+        { count: unresolved, pages: cov.unresolvedPages }));
     }
   } else if (a.imageInfo) {
     const info = a.imageInfo;
@@ -494,6 +540,11 @@ export function runChecks(a: AnalysisResult, s: Settings): Finding[] {
       out.push(f('img-dpi-meta', 'resolution', 'info', L(`Image resolution setting: ${info.embeddedDpi}dpi`, `画像の解像度設定: ${info.embeddedDpi}dpi`),
         L(`This is the resolution in the metadata. Actual print quality depends on the effective resolution at the specified size (see the bleed check).`,
           `メタデータに記録されている解像度です。実際の印刷品質は、指定サイズでの実効解像度で決まります (塗り足しのチェックを参照)。`)));
+    } else if (info.embeddedDpiXY) {
+      const { x, y } = info.embeddedDpiXY;
+      out.push(f('img-dpi-meta', 'resolution', 'info', L(`Image resolution setting: ${x}×${y}dpi (non-square pixels)`, `画像の解像度設定: ${x}×${y}dpi (縦横で異なる)`),
+        L(`The metadata states a different resolution for each axis, so no single physical size follows from it and the size was not estimated from the metadata. Print quality is judged from the pixel dimensions at the specified size (see the bleed check). Re-export with square pixels if this is unintended.`,
+          `メタデータの解像度が縦と横で異なるため、ここから 1 つの実寸は決まりません。メタデータからのサイズ推定は行っていません。印刷品質は、指定サイズに対するピクセル数で判定しています (塗り足しのチェックを参照)。意図したものでなければ、正方画素で書き出し直してください。`)));
     }
   }
 

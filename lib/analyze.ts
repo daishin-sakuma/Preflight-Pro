@@ -45,11 +45,12 @@ export function buildMarkers(a: Pick<AnalysisResult, 'content' | 'images'>, sett
 }
 
 // (Re)derive markers and findings from the raw analysis data. Also called
-// after a page beyond the initially analyzed window has been rendered, so its
-// images and ink estimate join the verdict instead of only showing up on the
-// preview.
+// whenever a further page of a PDF has been measured (or failed): the current
+// per-page measurement is taken in one piece, so the images, the ink estimate
+// and the count of pages still unmeasured always belong together.
 export function evaluate(result: AnalysisResult, settings: Settings): AnalysisResult {
-  const next: AnalysisResult = { ...result, markers: buildMarkers(result, settings) };
+  const base: AnalysisResult = { ...result, ...result.measurement?.() };
+  const next: AnalysisResult = { ...base, markers: buildMarkers(base, settings) };
   next.findings = runChecks(next, settings);
   return next;
 }
@@ -104,6 +105,7 @@ export async function analyzeFile(
       content: r.content,
       images: r.images,
       tac: r.tac,
+      coverage: r.coverage,
       previews: r.previews,
       renderScale: r.renderScale,
       renderScales: r.renderScales,
@@ -112,6 +114,10 @@ export async function analyzeFile(
       notes: r.notes,
       renderPage: r.renderPage,
       ensurePage: r.ensurePage,
+      measurement: r.measurement,
+      subscribe: r.subscribe,
+      measureAll: r.measureAll,
+      pinPages: r.pinPages,
       dispose: r.dispose,
       markers: [],
     };
@@ -173,6 +179,20 @@ export async function analyzeFile(
       const c = document.createElement('canvas');
       c.width = tw; c.height = th;
       const ctx = c.getContext('2d', { willReadFrequently: true })!;
+      // The file says it can be transparent (alpha channel / tRNS): look at
+      // the decoded pixels before the white backdrop goes in, so an alpha
+      // channel that is opaque everywhere is not reported as transparency.
+      if (info.hasAlpha) {
+        try {
+          ctx.clearRect(0, 0, tw, th);
+          ctx.drawImage(bitmap, 0, 0, tw, th);
+          const px = ctx.getImageData(0, 0, tw, th).data;
+          let used = false;
+          for (let i = 3; i < px.length; i += 4) if (px[i] < 255) { used = true; break; }
+          info.alphaUsed = used;
+          ctx.clearRect(0, 0, tw, th);
+        } catch { /* left undetermined */ }
+      }
       ctx.fillStyle = '#fff';
       ctx.fillRect(0, 0, tw, th);
       ctx.drawImage(bitmap, 0, 0, tw, th); // downscales if the bitmap is full-size

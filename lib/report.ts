@@ -9,11 +9,12 @@
 // The report is a document to hand to a print shop, so it always renders as a
 // fixed light document independent of the app theme.
 
-import pako from 'pako';
+import { deflate } from 'pako';
 import type { AnalysisResult, Settings, Severity } from './types.ts';
-import { CATEGORY_LABELS, CATEGORY_ORDER, pageRenderScale } from './types.ts';
+import { CATEGORY_ORDER, categoryLabel, formatPages, pageRenderScale } from './types.ts';
+import { L, getLocale, tx } from './i18n.ts';
 import { renderOverlays } from './overlay.ts';
-import { paperSizeMm, PAPER_PRESETS } from './presets.ts';
+import { paperSizeMm, PAPER_PRESETS, presetLabel } from './presets.ts';
 import { PdfDoc, encodeWinAnsi } from './pdfdoc.ts';
 import { SubsetFont } from './fontEmbed.ts';
 
@@ -77,6 +78,7 @@ const SEV_COLOR: Record<Severity, string> = {
   error: '#dc2626', warning: '#b45309', ok: '#15803d', info: '#64748b',
 };
 const SEV_LABEL: Record<Severity, string> = { error: 'ERROR', warning: 'WARN', ok: 'OK', info: 'INFO' };
+const SEV_LABEL_JA: Record<Severity, string> = { error: 'エラー', warning: '注意', ok: 'OK', info: '情報' };
 const SEV_RANK: Record<Severity, number> = { ok: 0, info: 1, warning: 2, error: 3 };
 
 // Helvetica-first so canvas measurement matches the PDF's Standard-14
@@ -99,7 +101,7 @@ const canvasFlateRgb = (c: HTMLCanvasElement): Uint8Array => {
   for (let i = 0, o = 0; i < data.length; i += 4) {
     rgb[o++] = data[i]; rgb[o++] = data[i + 1]; rgb[o++] = data[i + 2];
   }
-  return pako.deflate(rgb);
+  return deflate(rgb);
 };
 
 // ---- PDF painter --------------------------------------------------------------
@@ -112,6 +114,8 @@ class PdfPainter {
   private ltBold: SubsetFont | null = null;
   private jpReg: SubsetFont | null = null;   // Zen Kaku Gothic New (Japanese)
   private jpBold: SubsetFont | null = null;
+  // text of the block being typeset (see block()); null outside a block
+  private blockText: string | null = null;
 
   // fetch + parse the embedded fonts (Figtree always; JP weights only when the
   // report contains CJK). Failures are fine — text() falls back per line.
@@ -122,6 +126,8 @@ class PdfPainter {
       needsCjk ? fetchFont(FONT_URLS.jpRegular) : Promise.resolve(null),
       needsCjk ? fetchFont(FONT_URLS.jpBold) : Promise.resolve(null),
     ]);
+    // SubsetFont.parse returns null for a font it cannot use (truncated
+    // download, unexpected format) — that line then takes the next fallback
     this.ltReg = ltR ? SubsetFont.parse(ltR) : null;
     this.ltBold = ltB ? SubsetFont.parse(ltB) : null;
     this.jpReg = jpR ? SubsetFont.parse(jpR) : null;
@@ -136,12 +142,28 @@ class PdfPainter {
     if (this.ltBold?.used) this.doc.setCidFont('F6', this.ltBold.build('PFPROD+Figtree-Bold'));
   }
 
-  // per-line font resolution: Figtree → Zen Kaku → Helvetica → raster (null)
+  // Typeset a multi-line block in ONE face: the font is chosen for the whole
+  // text, so a value that wraps (a long mixed Latin/Japanese file name) does
+  // not switch between Figtree and Zen Kaku from one line to the next.
+  block<T>(text: string, fn: () => T): T {
+    this.blockText = text;
+    try { return fn(); } finally { this.blockText = null; }
+  }
+
+  // font resolution: Figtree → Zen Kaku → Helvetica → raster (null). Inside a
+  // block() the face that covers the whole block is used for every line.
   private pickFont(t: string): { font: SubsetFont; res: string } | 'helvetica' | null {
     const lt = this.bold ? this.ltBold ?? this.ltReg : this.ltReg;
-    if (lt?.covers(t)) return { font: lt, res: lt === this.ltBold ? 'F6' : 'F5' };
     const jp = this.bold ? this.jpBold ?? this.jpReg : this.jpReg;
-    if (jp?.covers(t)) return { font: jp, res: jp === this.jpBold ? 'F4' : 'F3' };
+    const asLt = lt ? { font: lt, res: lt === this.ltBold ? 'F6' : 'F5' } : null;
+    const asJp = jp ? { font: jp, res: jp === this.jpBold ? 'F4' : 'F3' } : null;
+    const whole = this.blockText;
+    if (whole !== null && whole !== t) {
+      if (asLt?.font.covers(whole)) return asLt;
+      if (asJp?.font.covers(whole) && asJp.font.covers(t)) return asJp;
+    }
+    if (asLt?.font.covers(t)) return asLt;
+    if (asJp?.font.covers(t)) return asJp;
     if (encodeWinAnsi(t) !== null) return 'helvetica';
     return null;
   }
@@ -212,27 +234,47 @@ class PdfPainter {
 
 // ---- shared layout ------------------------------------------------------------
 
+// Line breaking for Latin and Japanese text. A run of non-CJK characters (a
+// word, a number with its unit) stays together and breaks at spaces; a CJK
+// character may break after itself, except that a line never starts with
+// closing punctuation / small kana and never ends with an opening bracket.
+const CJK_CHAR = '\\u3000-\\u30ff\\u3400-\\u9fff\\uff00-\\uffef';
+const BREAK_UNITS = new RegExp(`\\s+|[${CJK_CHAR}]|[^\\s${CJK_CHAR}]+`, 'g');
+const NO_LINE_START = /^[、。，．・：；！？）」』】〉》ー々ぁぃぅぇぉっゃゅょァィゥェォッャュョ)\]%]/;
+const NO_LINE_END = /[（「『【〈《(\[]$/;
+
 function wrap(p: PdfPainter, text: string, maxW: number): string[] {
-  const words = text.split(/\s+/);
+  const units = text.trim().match(BREAK_UNITS) ?? [];
   const lines: string[] = [];
   let line = '';
-  for (const word of words) {
-    const probe = line ? `${line} ${word}` : word;
-    if (p.measure(probe) <= maxW) { line = probe; continue; }
-    if (line) lines.push(line);
-    if (p.measure(word) > maxW) {
+  const flush = () => {
+    let carry = '';
+    let out = line.trimEnd();
+    while (out.length > 1 && NO_LINE_END.test(out)) { carry = out.slice(-1) + carry; out = out.slice(0, -1); }
+    if (out) lines.push(out);
+    line = carry;
+  };
+  for (const raw of units) {
+    const space = /^\s/.test(raw);
+    const unit = space ? ' ' : raw;
+    if (space && !line) continue;                       // no leading space
+    if (p.measure((line + unit).trimEnd()) <= maxW) { line += unit; continue; }
+    if (space) { flush(); continue; }                   // break at the space
+    if (line && NO_LINE_START.test(unit) && unit.length === 1) { line += unit; continue; }  // hang it
+    if (line) flush();
+    if (p.measure(line + unit) > maxW) {
       // hard-split an over-long single word (long names / values)
-      let part = '';
-      for (const ch of word) {
-        if (p.measure(part + ch) > maxW) { lines.push(part); part = ch; }
+      let part = line;
+      for (const ch of unit) {
+        if (part && p.measure(part + ch) > maxW) { lines.push(part); part = ch; }
         else part += ch;
       }
       line = part;
     } else {
-      line = word;
+      line += unit;
     }
   }
-  if (line) lines.push(line);
+  if (line.trim()) lines.push(line.trimEnd());
   return lines;
 }
 
@@ -273,12 +315,21 @@ function paintReport(
   newPage();
 
   // ---- title block (app icon + title, generation info at the right) ----
-  if (logo) p.image(logo, M, y + 1, 46, 46);
-  p.setFont(44, true);
-  p.text('Preflight report', logo ? M + 62 : M, y + 40, INK);
-  p.setFont(22, false);
-  const gen = `Generated ${new Date().toLocaleString('en-US')} · Preflight Pro`;
-  p.text(gen, W - M - p.measure(gen), y + 40, SUBTLE);
+  // Icon and title form one lockup in the proportions of the app header: the
+  // icon is ~1.4× the type size and the gap 0.4× the icon. The title is
+  // centred on the icon optically — by the middle of the capitals (Latin) or
+  // of the character body (Japanese, set a step smaller because its glyphs
+  // fill the em box) — not by its line box.
+  const ICON = 46, ICON_GAP = 18;
+  const ja = getLocale() === 'ja';
+  const titleSize = ja ? 29 : 32;
+  const titleBase = y + 1 + ICON / 2 + titleSize * (ja ? 0.38 : 0.35);
+  if (logo) p.image(logo, M, y + 1, ICON, ICON);
+  p.setFont(titleSize, true);
+  p.text(L('Preflight report', 'プリフライトレポート'), logo ? M + ICON + ICON_GAP : M, titleBase, INK);
+  p.setFont(20, false);
+  const gen = L(`Generated ${new Date().toLocaleString('en-US')} · Preflight Pro`, `作成 ${new Date().toLocaleString('ja-JP')} · Preflight Pro`);
+  p.text(gen, W - M - p.measure(gen), titleBase, SUBTLE);
   y += 72;
   p.line(M, y, W - M, y, LINE, 2);
   y += 34;
@@ -287,18 +338,24 @@ function paintReport(
   const paper = paperSizeMm(settings.paperId, settings.customWmm, settings.customHmm, settings.landscape);
   const preset = PAPER_PRESETS.find((q) => q.id === settings.paperId);
   const facts: [string, string][] = [
-    ['File', `${result.fileName} (${(result.fileSize / 1024 / 1024).toFixed(2)}MB · ${result.kind === 'pdf' ? `PDF · ${result.pageCount} page${result.pageCount > 1 ? 's' : ''}` : `${result.imageInfo?.format.toUpperCase() ?? 'image'}`})`],
-    ['Finished size', `${paper.wMm}×${paper.hMm}mm${preset && preset.id !== 'custom' ? ` (${preset.label})` : ''}${settings.landscape ? ' · landscape' : ''}${settings.scale !== 1 ? ` · design scale 1:${settings.scale}` : ''}`],
-    ['Criteria', `Bleed ${settings.bleedMm}mm · Ink limit ${settings.tacLimit}% · Min resolution ${settings.minDpi}dpi · RGB: ${settings.requireCmyk ? 'error (CMYK required)' : 'warning only'}`],
+    [L('File', 'ファイル'), `${result.fileName} (${(result.fileSize / 1024 / 1024).toFixed(2)}MB · ${result.kind === 'pdf'
+      ? L(`PDF · ${result.pageCount} page${result.pageCount > 1 ? 's' : ''}`, `PDF · ${result.pageCount} ページ`)
+      : `${result.imageInfo?.format.toUpperCase() ?? L('image', '画像')}`})`],
+    [L('Finished size', '仕上がりサイズ'), `${paper.wMm}×${paper.hMm}mm${preset && preset.id !== 'custom' ? ` (${presetLabel(preset)})` : ''}${settings.landscape ? L(' · landscape', ' · 横') : ''}${settings.scale !== 1 ? L(` · design scale 1:${settings.scale}`, ` · 縮尺 1:${settings.scale}`) : ''}`],
+    [L('Criteria', 'チェック基準'), L(
+      `Bleed ${settings.bleedMm}mm · Ink limit ${settings.tacLimit}% · Min resolution ${settings.minDpi}dpi · RGB: ${settings.requireCmyk ? 'error (CMYK required)' : 'warning only'}`,
+      `塗り足し ${settings.bleedMm}mm · インキ上限 ${settings.tacLimit}% · 必要解像度 ${settings.minDpi}dpi · RGB: ${settings.requireCmyk ? 'エラー (CMYK 必須)' : '注意のみ'}`)],
   ];
   for (const [label, value] of facts) {
     p.setFont(20, true);
     p.text(label.toUpperCase(), M, y, SUBTLE);
     p.setFont(23, false);
-    for (const line of wrap(p, value, CW - 220)) {
-      p.text(line, M + 220, y, INK);
-      y += 30;
-    }
+    p.block(value, () => {
+      for (const line of wrap(p, value, CW - 220)) {
+        p.text(line, M + 220, y, INK);
+        y += 30;
+      }
+    });
     y += 8;
   }
   y += 10;
@@ -309,15 +366,15 @@ function paintReport(
   const oks = result.findings.filter((x) => x.severity === 'ok').length;
   const verdictColor = errs ? SEV_COLOR.error : warns ? SEV_COLOR.warning : SEV_COLOR.ok;
   const verdictText = errs
-    ? 'Problems were found that need fixing'
-    : warns ? 'Ready to submit, but some items are worth reviewing' : 'All checks passed';
+    ? L('Problems were found that need fixing', '修正が必要な問題が見つかりました')
+    : warns ? L('Ready to submit, but some items are worth reviewing', '入稿できますが、確認をおすすめする項目があります') : L('All checks passed', 'すべてのチェックに合格しました');
   ensure(96);
   p.fillRect(M, y, CW, 76, WELL, 10);
   p.strokeRect(M, y, CW, 76, verdictColor, 2, 10);
   p.setFont(27, true);
   p.text(verdictText, M + 28, y + 47, verdictColor);
   p.setFont(23, false);
-  const tally = `Errors ${errs} · Warnings ${warns} · OK ${oks}`;
+  const tally = L(`Errors ${errs} · Warnings ${warns} · OK ${oks}`, `エラー ${errs} · 注意 ${warns} · OK ${oks}`);
   p.text(tally, W - M - 28 - p.measure(tally), y + 47, MUTED);
   y += 76 + 44;
 
@@ -327,22 +384,29 @@ function paintReport(
     const items = result.findings
       .filter((f) => f.category === cat)
       .sort((a, b) => SEV_RANK[b.severity] - SEV_RANK[a.severity]);
-    ensure(70);
+    // height of one finding: tag + title line, detail lines, page list, gap
+    const blockHeight = (f: (typeof items)[number]) => {
+      p.setFont(21, false);
+      const lines = p.block(f.detail, () => wrap(p, f.detail, CW - 40));
+      return 34 + lines.length * 27 + (f.pages?.length ? 26 : 0) + 18;
+    };
+    // a heading never stays behind at the foot of a page: it moves on together
+    // with the first finding of its section
+    ensure(44 + (items[0] ? blockHeight(items[0]) : 26));
     p.setFont(26, true);
-    p.text(`${ci + 1}. ${CATEGORY_LABELS[cat]}`, M, y, INK);
+    p.text(`${ci + 1}. ${categoryLabel(cat)}`, M, y, INK);
     y += 14;
     p.line(M, y, W - M, y, LINE, 1);
     y += 30;
 
     for (const f of items) {
       p.setFont(21, false);
-      const detailLines = wrap(p, f.detail, CW - 40);
-      const blockH = 34 + detailLines.length * 27 + (f.pages?.length ? 26 : 0) + 18;
-      ensure(blockH);
+      const detailLines = p.block(f.detail, () => wrap(p, f.detail, CW - 40));
+      ensure(blockHeight(f));
 
       // severity tag
       p.setFont(17, true);
-      const tag = SEV_LABEL[f.severity];
+      const tag = L(SEV_LABEL[f.severity], SEV_LABEL_JA[f.severity]);
       const tagW = p.measure(tag) + 18;
       p.fillRect(M, y - 17, tagW, 24, SEV_COLOR[f.severity], 4);
       p.text(tag, M + 9, y + 1, '#ffffff');
@@ -352,13 +416,15 @@ function paintReport(
       y += 32;
       // detail
       p.setFont(21, false);
-      for (const line of detailLines) {
-        p.text(line, M + 40, y, MUTED);
-        y += 27;
-      }
+      p.block(f.detail, () => {
+        for (const line of detailLines) {
+          p.text(line, M + 40, y, MUTED);
+          y += 27;
+        }
+      });
       if (f.pages?.length) {
         p.setFont(19, false);
-        p.text(`Pages: ${f.pages.join(', ')}`, M + 40, y, SUBTLE);
+        p.text(L(`Pages: ${formatPages(f.pages)}`, `ページ: ${formatPages(f.pages)}`), M + 40, y, SUBTLE);
         y += 26;
       }
       y += 18;
@@ -374,7 +440,7 @@ function paintReport(
   if (previewIdxs.length) {
     ensure(120);
     p.setFont(26, true);
-    p.text(`${catIndex.length + 1}. Page previews (guides / dimensions / bleed)`, M, y, INK);
+    p.text(`${catIndex.length + 1}. ${L('Page previews (guides / dimensions / bleed)', 'ページプレビュー (ガイド / 寸法 / 塗り足し)')}`, M, y, INK);
     y += 14;
     p.line(M, y, W - M, y, LINE, 1);
     y += 34;
@@ -394,14 +460,14 @@ function paintReport(
       p.image(comp, dx, y, dw, dh, LINE);
       y += dh + 8;
       p.setFont(19, false);
-      const cap = result.pageCount > 1 ? `Page ${i + 1}` : result.fileName;
+      const cap = result.pageCount > 1 ? L(`Page ${i + 1}`, `${i + 1} ページ`) : result.fileName;
       p.text(cap, M + Math.round((CW - p.measure(cap)) / 2), y + 12, SUBTLE);
       y += 44;
     }
   }
 
   p.footers((i, total) => ({
-    left: 'Preflight Pro — pre-submission self-check (does not replace the shop\'s inspection)',
+    left: L('Preflight Pro — pre-submission self-check (does not replace the shop\'s inspection)', 'Preflight Pro — 入稿前のセルフチェック (印刷所のデータチェックに代わるものではありません)'),
     right: `${i + 1} / ${total}`,
   }));
 }
@@ -424,9 +490,10 @@ function reportNeedsCjk(result: AnalysisResult): boolean {
   const texts = [
     result.fileName,
     ...result.findings.flatMap((f) => [f.title, f.detail]),
-    ...result.notes,
+    ...result.notes.map(tx),
   ];
-  return texts.some((t) => encodeWinAnsi(t) === null);
+  // the Japanese report sets its own labels in Japanese
+  return getLocale() === 'ja' || texts.some((t) => encodeWinAnsi(t) === null);
 }
 
 export async function downloadReportPdf(result: AnalysisResult, settings: Settings): Promise<void> {

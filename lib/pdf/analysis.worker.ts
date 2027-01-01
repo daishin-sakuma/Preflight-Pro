@@ -3,36 +3,41 @@
 // seconds on large files, so they run off the main thread to keep the UI
 // responsive (see lib/analysisWorker.ts for the calling wrapper).
 
-import { rawScanPdf } from './rawScan.ts';
-import { interpretContent } from './contentInterp.ts';
+import { scanBundle, type ScanBundle } from './scanBundle.ts';
 import { precheckFile } from '../estimateSize.ts';
+import { errorText } from '../i18n.ts';
+
+// The scan of the most recent file, kept under the key the page gave that
+// file. The pre-check and the full check need the same scan; with this the
+// file is scanned (and its bytes copied to this worker) only once.
+let last: { key: number; bundle: ScanBundle } | null = null;
 
 self.addEventListener('message', (e: MessageEvent) => {
-  const { id, type, buf, bleedMm } = (e.data ?? {}) as {
-    id: number; type: 'scan' | 'precheck'; buf: ArrayBuffer; bleedMm?: number;
+  const { id, type, buf, bleedMm, key } = (e.data ?? {}) as {
+    id: number; type: 'scan' | 'precheck' | 'cached'; buf?: ArrayBuffer; bleedMm?: number; key?: number;
   };
   const reply = (msg: unknown) => (self as unknown as { postMessage(m: unknown): void }).postMessage(msg);
+  const keep = (bundle: ScanBundle) => { last = key === undefined ? null : { key, bundle }; };
   try {
-    const bytes = new Uint8Array(buf);
-    if (type === 'precheck') {
-      reply({ id, ok: true, result: precheckFile(bytes, bleedMm) });
+    if (type === 'cached') {
+      reply({ id, ok: true, result: last && last.key === key ? last.bundle : null });
       return;
     }
-    const raw = rawScanPdf(bytes);
-    const content = interpretContent(
-      raw.contentStreams, raw.scan.overprintTrue, raw.csNames, raw.fontNames, raw.gsNames,
-    );
-    reply({
-      id, ok: true,
-      result: {
-        scan: raw.scan,
-        boxes: raw.boxes,
-        aiArtboard: raw.aiArtboard,
-        gradientCmyk: raw.gradientCmyk,
-        content,
-      },
-    });
+    const bytes = new Uint8Array(buf!);
+    last = null;                       // a new file: the previous scan is stale
+    let result: unknown;
+    if (type === 'precheck') {
+      result = precheckFile(bytes, bleedMm, keep);
+    } else {
+      const bundle = scanBundle(bytes);
+      keep(bundle);
+      result = bundle;
+    }
+    reply({ id, ok: true, result });
   } catch (err) {
-    reply({ id, ok: false, error: String(err) });
+    // an error raised by the file itself (too large, unreadable): reported
+    // back as data — the worker stays healthy for the next file
+    // (both languages: the page, not this worker, knows which one is shown)
+    reply({ id, ok: false, error: errorText(err) });
   }
 });

@@ -1,9 +1,14 @@
 import type { Metadata, Viewport } from 'next';
-import { Figtree } from 'next/font/google';
+import localFont from 'next/font/local';
 import './globals.css';
 
-const figtree = Figtree({
-  subsets: ['latin'],
+// Figtree (variable, latin subset; SIL OFL — see brand/figtree-OFL.txt). Bundled
+// with the repo instead of fetched from Google Fonts, so a build needs no
+// network access and always ships the same font file.
+const figtree = localFont({
+  src: '../brand/figtree-latin-wght-normal.woff2',
+  weight: '300 900',
+  style: 'normal',
   display: 'swap',
   variable: '--font-figtree',
 });
@@ -104,7 +109,22 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
     ],
   };
   return (
+    // suppressHydrationWarning: the inline scripts below change lang / class /
+    // data-theme on <html> before React hydrates
     <html lang="en" className={figtree.variable} suppressHydrationWarning>
+      <head>
+        {/* The exported HTML is English; Japanese is applied after hydration.
+            For a visitor who will get Japanese (stored choice, else browser
+            language — the same rule as detectLocale in lib/i18n.ts), hide the
+            page until then so the English text never flashes. The timeout
+            shows the page anyway if the app fails to start. */}
+        <script
+          dangerouslySetInnerHTML={{
+            __html:
+              "try{var l=localStorage.getItem('preflight-pro:locale');if(l!=='ja'&&l!=='en'){l=((navigator.languages&&navigator.languages[0])||navigator.language||'').toLowerCase().indexOf('ja')===0?'ja':'en'}if(l==='ja'){var d=document.documentElement;d.lang='ja';d.classList.add('i18n-pending');setTimeout(function(){d.classList.remove('i18n-pending')},3000)}}catch(e){}",
+          }}
+        />
+      </head>
       <body>
         {/* apply the stored theme before first paint (no flash of wrong theme) */}
         <script

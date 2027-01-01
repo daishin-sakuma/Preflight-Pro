@@ -6,9 +6,10 @@ import type { AnalysisResult, Finding, MarkerKind, Settings } from '@/lib/types'
 import { DEFAULT_SETTINGS, MAX_FILE_BYTES, MM_PER_PT, designScale, pageRenderScale, sanitizeSettings } from '@/lib/types';
 import { PAPER_PRESETS, paperSizeMm, presetLabel } from '@/lib/presets';
 import type { PrecheckInfo } from '@/lib/estimateSize';
-import ResultsPanel, { worstSeverity } from '@/components/ResultsPanel';
+import ResultsPanel from '@/components/ResultsPanel';
 import Preview2D, { type Preview2DHandle } from '@/components/Preview2D';
 import { MARKER_STYLE, markerLabel, renderOverlays, applyWhiteOverprintSim } from '@/lib/overlay';
+import { verdictOf } from '@/lib/verdict';
 import SettingsForm from '@/components/SettingsForm';
 import LangToggle from '@/components/LangToggle';
 import SiteFooter from '@/components/SiteFooter';
@@ -116,6 +117,9 @@ function croppedToTrim(result: AnalysisResult, pageIdx: number): { canvas: HTMLC
 // target long-edge (px) for the 3D paper texture, so small previews aren't
 // magnified by the GPU into a jagged/soft mess (overlays stay crisp too).
 const TEX_TARGET = 2600;
+
+// Longest document whose remaining pages are measured without being asked.
+const AUTO_MEASURE_MAX_PAGES = 100;
 const ssFactor = (w: number, h: number) =>
   Math.min(3, Math.max(1, TEX_TARGET / Math.max(w, h)));
 
@@ -260,6 +264,8 @@ export default function HomeApp({ initialLocale, guides }: Props) {
     fileRef.current = null;
     analyzedFileRef.current = null;
     preReqRef.current++;               // drop any pre-check still in flight
+    // (lazy modules: nothing to forget when the worker module never loaded)
+    void import('@/lib/analysisWorker').then((m) => m.forgetScan());
     setResult(null);
     setPre(null);
     setEstimating(false);
@@ -605,13 +611,10 @@ export default function HomeApp({ initialLocale, guides }: Props) {
     setSettingsFormKey((k) => k + 1);
   }, []);
 
-  const summary = useMemo(() => {
-    if (!result) return null;
-    const errs = result.findings.filter((x) => x.severity === 'error').length;
-    const warns = result.findings.filter((x) => x.severity === 'warning').length;
-    const oks = result.findings.filter((x) => x.severity === 'ok').length;
-    return { errs, warns, oks, worst: worstSeverity(result.findings) };
-  }, [result]);
+  // the overall verdict — the same function the PDF report uses
+  // (locale: its wording is in the active language)
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const summary = useMemo(() => (result ? verdictOf(result) : null), [result, locale]);
 
   // overlays shown in 3D too: full page (bleed included) with composited guides
   const overlaysOn = showGuides || showDims || showBleed || showTac || !!markerKind || simWhiteOp;
@@ -653,31 +656,59 @@ export default function HomeApp({ initialLocale, guides }: Props) {
   // a new number whenever either face was (re)drawn
   const rev3d = useMemo(() => ++texRev.current, [paper3d, back3d]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // On-demand page rendering (PDF, pages beyond the initially analyzed window):
-  // when the shown page (or its 3D back face) has no preview yet, render it.
-  // Rendering also measures that page's images and ink, so the findings and
-  // markers are re-derived — a problem on page 20 must change the verdict, not
-  // only appear on the preview.
+  // Previews on demand (PDF): when the shown page (or its 3D back face) has no
+  // preview — not rendered yet, or dropped from the cache — render it.
+  // (A page that failed to render is not asked for again here; "Retry" does that.)
   useEffect(() => {
     if (phase !== 'result' || !result?.ensurePage) return;
-    const need = [pageIdx, backPageIdx].filter(
-      (i): i is number => i !== null && i < result.pageCount && !result.previews[i],
-    );
-    if (!need.length) return;
+    const shown = [pageIdx, backPageIdx].filter((i): i is number => i !== null && i < result.pageCount);
+    result.pinPages?.(shown);            // previews on screen stay in the cache
+    const need = shown.filter((i) => !result.previews[i]);
+    if (!need.length) { setPageLoading(false); return; }
     let cancelled = false;
     setPageLoading(true);
-    void (async () => {
-      const rendered = await Promise.all(need.map((i) => result.ensurePage!(i)));
-      const { evaluate } = await import('@/lib/analyze');
-      if (cancelled) return;
-      setPageLoading(false);
-      // only re-render on success — a failed page would otherwise loop forever
-      if (rendered.some(Boolean)) {
-        setResult((r) => (r ? evaluate(r, analyzedSettingsRef.current) : r));
-      }
-    })();
+    void Promise.all(need.map((i) => result.ensurePage!(i))).then(() => {
+      if (!cancelled) setPageLoading(false);
+    });
     return () => { cancelled = true; };
   }, [phase, result, pageIdx, backPageIdx]);
+
+  // A page of the open file was measured (or failed): take the new state into
+  // the result. This does not depend on which page is shown, or on the
+  // request that started the rendering still being current — only on the
+  // measurement belonging to the file on screen (`subscribe` is that file's
+  // own; a result of an earlier file finds no listener). Changes arriving
+  // close together, as while the remaining pages are measured in the
+  // background, are taken in one go.
+  const subscribeToPages = result?.subscribe;
+  useEffect(() => {
+    if (!subscribeToPages) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let live = true;
+    const analyze = import('@/lib/analyze');
+    const unsubscribe = subscribeToPages(() => {
+      if (timer) return;
+      timer = setTimeout(() => {
+        timer = null;
+        void analyze.then(({ evaluate }) => {
+          if (!live) return;
+          setResult((r) => (r && r.subscribe === subscribeToPages ? evaluate(r, analyzedSettingsRef.current) : r));
+        });
+      }, 80);
+    });
+    return () => { live = false; unsubscribe(); if (timer) clearTimeout(timer); };
+  }, [subscribeToPages]);
+
+  // Pages beyond the ones measured up front: measured in the background right
+  // away on a document of ordinary length, so the verdict completes without
+  // anything having to be opened. (A very long document waits for the
+  // "Measure all pages" button — that is minutes of work.)
+  const measureAllPages = result?.measureAll;
+  useEffect(() => {
+    const r = resultRef.current;
+    if (phase !== 'result' || !measureAllPages || !r?.coverage) return;
+    if (r.coverage.pending > 0 && r.pageCount <= AUTO_MEASURE_MAX_PAGES) void measureAllPages();
+  }, [phase, measureAllPages]);
 
   // whether this file has any white-overprint spots to simulate
   const hasWhiteOp = !!result?.markers.some((m) => m.kind === 'white-op');
@@ -1025,8 +1056,12 @@ export default function HomeApp({ initialLocale, guides }: Props) {
                             <span className="pcLabel">{L('Image', '画像')}</span>
                             <span className="pcValue">
                               {pre.image.format.toUpperCase()} · {pre.image.colorSpace} · {pre.image.width}×{pre.image.height}px
-                              {pre.image.dpi ? ` · ${pre.image.dpi}dpi` : L(' · no resolution info', ' · 解像度情報なし')}
-                              {pre.image.hasAlpha && <span className="pcWarn withIcon">{L(' · has transparency', ' · 透明部分あり')}<IconWarn /></span>}
+                              {pre.image.dpi
+                                ? ` · ${pre.image.dpi}dpi`
+                                : pre.image.dpiXY
+                                  ? ` · ${pre.image.dpiXY.x}×${pre.image.dpiXY.y}dpi`
+                                  : L(' · no resolution info', ' · 解像度情報なし')}
+                              {pre.image.hasAlpha && <span className="pcWarn withIcon">{L(' · transparency data', ' · 透明情報あり')}<IconWarn /></span>}
                             </span>
                           </>
                         )}
@@ -1122,9 +1157,14 @@ export default function HomeApp({ initialLocale, guides }: Props) {
 
       {phase === 'result' && result && summary && (
         <div className="resultWrap">
-          <div className={`summaryBanner ${summary.errs ? 'fail' : summary.warns ? 'warn' : 'pass'}`}>
+          <div className={`summaryBanner ${summary.level}`}>
             <span className="sbIcon" aria-hidden="true">
-              {summary.errs ? (
+              {summary.level === 'incomplete' ? (
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"
+                  strokeLinecap="round" strokeLinejoin="round">
+                  <circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" />
+                </svg>
+              ) : summary.errs ? (
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"
                   strokeLinecap="round" strokeLinejoin="round">
                   <circle cx="12" cy="12" r="9" /><path d="m14.5 9.5-5 5M9.5 9.5l5 5" />
@@ -1142,12 +1182,9 @@ export default function HomeApp({ initialLocale, guides }: Props) {
                 </svg>
               )}
             </span>
-            <span className="sbText">
-              {summary.errs
-                ? L('Problems were found that need fixing', '修正が必要な問題が見つかりました')
-                : summary.warns
-                  ? L('Ready to submit, but some items are worth reviewing', '入稿できますが、確認しておきたい項目があります')
-                  : L('All checks passed', 'すべてのチェックに合格しました')}
+            <span className="sbText" role="status">
+              {summary.text}
+              {summary.note && <span className="sbNote">{summary.note}</span>}
             </span>
             <span className="chips">
               {summary.errs > 0 && <span className="chip err"><i />{L('Errors', 'エラー')} <b>{summary.errs}</b></span>}
@@ -1155,6 +1192,17 @@ export default function HomeApp({ initialLocale, guides }: Props) {
               <span className="chip ok"><i />OK <b>{summary.oks}</b></span>
             </span>
             <span className="sbActions">
+              {summary.measuring ? (
+                <span className="sbBusy">{L('Measuring the remaining pages…', '残りのページを測定しています…')}</span>
+              ) : summary.pending > 0 ? (
+                <button className="btn ghost small" onClick={() => void result.measureAll?.()}>
+                  {L('Measure all pages', 'すべてのページを測定')}
+                </button>
+              ) : summary.unverified > 0 && result.measureAll ? (
+                <button className="btn ghost small" onClick={() => void result.measureAll?.()}>
+                  {L('Retry', 'もう一度測定')}
+                </button>
+              ) : null}
               <button className="btn ghost small" disabled={exporting} onClick={exportReport}>
                 {exporting ? L('Exporting…', '書き出し中…') : L('PDF report', 'PDFレポート')}
               </button>
@@ -1234,6 +1282,11 @@ export default function HomeApp({ initialLocale, guides }: Props) {
                   finished={!overlaysOn}
                   locale={locale}
                 />
+              )}
+              {!pageLoading && !result.previews[pageIdx] && result.coverage?.failed.includes(pageIdx + 1) && (
+                <div className="pageLoading pageFailed" role="status">
+                  <p>{L('This page could not be rendered.', 'このページは描画できませんでした。')}</p>
+                </div>
               )}
               {pageLoading && !result.previews[pageIdx] && (
                 <div className="pageLoading" role="status" aria-label={L('Rendering page', 'ページを描画しています')}>

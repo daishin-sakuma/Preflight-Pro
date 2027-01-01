@@ -10,11 +10,25 @@ import type { ImageFileInfo } from './types.ts';
 const ascii = (bytes: Uint8Array, off: number, len: number): string =>
   String.fromCharCode(...bytes.subarray(off, Math.min(bytes.length, off + len)));
 
+// One resolution for the image, or both axes when they disagree. Pixels that
+// are not square have no single "dpi": a physical size derived from the X
+// value alone would be wrong along the other axis.
+function density(x: number | null, y: number | null): Pick<ImageFileInfo, 'embeddedDpi' | 'embeddedDpiXY'> {
+  if (x === null || !(x > 0)) return { embeddedDpi: null };
+  if (y === null || !(y > 0)) return { embeddedDpi: Math.round(x) };
+  if (Math.abs(x - y) <= Math.max(x, y) * 0.01) return { embeddedDpi: Math.round(x) };
+  return { embeddedDpi: null, embeddedDpiXY: { x: Math.round(x), y: Math.round(y) } };
+}
+
 export function analyzePng(bytes: Uint8Array): ImageFileInfo {
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   // signature is 8 bytes; IHDR follows
   let width = 0, height = 0, colorType = 0;
-  let dpi: number | null = null;
+  let dpiX: number | null = null, dpiY: number | null = null;
+  // tRNS: transparency without an alpha channel. For indexed colour it gives
+  // an alpha value per palette entry; for greyscale / truecolour it names one
+  // colour that is fully transparent wherever it occurs.
+  let trns: 'none' | 'opaque' | 'palette' | 'key' = 'none';
   let hasIcc = false;
   let iccName: string | null = null;
 
@@ -32,9 +46,21 @@ export function analyzePng(bytes: Uint8Array): ImageFileInfo {
       }
     } else if (type === 'pHYs') {
       if (avail >= 9) {
-        const ppuX = dv.getUint32(dataOff);
+        const ppuX = dv.getUint32(dataOff), ppuY = dv.getUint32(dataOff + 4);
         const unit = bytes[dataOff + 8];
-        if (unit === 1 && ppuX > 0) dpi = Math.round(ppuX * 0.0254); // pixels per metre -> dpi
+        // pixels per metre -> dpi (unit 0 states the pixel aspect ratio only)
+        if (unit === 1 && ppuX > 0) { dpiX = ppuX * 0.0254; dpiY = ppuY > 0 ? ppuY * 0.0254 : null; }
+      }
+    } else if (type === 'tRNS') {
+      const n = Math.max(0, Math.min(len, avail));
+      if (colorType === 3) {
+        // entries past the end of the chunk are opaque; all-255 means the
+        // chunk is there but makes nothing transparent
+        let any = false;
+        for (let i = 0; i < n; i++) if (bytes[dataOff + i] < 255) { any = true; break; }
+        trns = any ? 'palette' : 'opaque';
+      } else if ((colorType === 0 && n >= 2) || (colorType === 2 && n >= 6)) {
+        trns = 'key';
       }
     } else if (type === 'iCCP') {
       hasIcc = true;
@@ -48,19 +74,25 @@ export function analyzePng(bytes: Uint8Array): ImageFileInfo {
     off = dataOff + len + 4;
   }
 
-  const hasAlpha = colorType === 4 || colorType === 6;
+  const alphaSource: ImageFileInfo['alphaSource'] =
+    colorType === 4 || colorType === 6 ? 'channel'
+      : trns === 'palette' ? 'palette'
+        : trns === 'key' ? 'color-key'
+          : undefined;
+  const hasAlpha = alphaSource !== undefined;
   const colorSpace: ImageFileInfo['colorSpace'] =
     colorType === 0 || colorType === 4 ? 'gray'
       : colorType === 3 ? 'palette'
         : 'rgb';
 
-  return { format: 'png', width, height, colorSpace, hasAlpha, embeddedDpi: dpi, hasIccProfile: hasIcc, iccName };
+  return { format: 'png', width, height, colorSpace, hasAlpha, alphaSource, ...density(dpiX, dpiY), hasIccProfile: hasIcc, iccName };
 }
 
 // Resolution from an Exif APP1 payload (a TIFF structure): IFD0 tags
-// XResolution (0x011A, RATIONAL) and ResolutionUnit (0x0128: 2 = inch, 3 = cm).
-// Written by cameras and by apps that do not emit a JFIF density.
-function exifDpi(bytes: Uint8Array, tiff: number, end: number): number | null {
+// XResolution / YResolution (0x011A / 0x011B, RATIONAL) and ResolutionUnit
+// (0x0128: 2 = inch, 3 = cm). Written by cameras and by apps that do not emit
+// a JFIF density.
+function exifDpi(bytes: Uint8Array, tiff: number, end: number): { x: number; y: number | null } | null {
   if (tiff + 8 > end) return null;
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const order = ascii(bytes, tiff, 2);
@@ -70,34 +102,34 @@ function exifDpi(bytes: Uint8Array, tiff: number, end: number): number | null {
   const ifd = tiff + dv.getUint32(tiff + 4, le);
   if (ifd + 2 > end) return null;
   const count = dv.getUint16(ifd, le);
-  let xres: number | null = null;
+  let xres: number | null = null, yres: number | null = null;
   let unit = 2;                                   // TIFF default: inches
   for (let i = 0; i < count; i++) {
     const e = ifd + 2 + i * 12;
     if (e + 12 > end) break;
     const tag = dv.getUint16(e, le);
-    if (tag === 0x011a) {
+    if (tag === 0x011a || tag === 0x011b) {
       const p = tiff + dv.getUint32(e + 8, le);
       if (p + 8 <= end) {
         const num = dv.getUint32(p, le), den = dv.getUint32(p + 4, le);
-        if (den > 0) xres = num / den;
+        if (den > 0) { if (tag === 0x011a) xres = num / den; else yres = num / den; }
       }
     } else if (tag === 0x0128) {
       unit = dv.getUint16(e + 8, le);
     }
   }
   if (xres === null || !(xres > 0)) return null;
-  if (unit === 2) return Math.round(xres);
-  if (unit === 3) return Math.round(xres * 2.54);
-  return null;                                    // unit 1: aspect ratio only
+  const k = unit === 2 ? 1 : unit === 3 ? 2.54 : 0;
+  if (!k) return null;                            // unit 1: aspect ratio only
+  return { x: xres * k, y: yres !== null && yres > 0 ? yres * k : null };
 }
 
 export function analyzeJpeg(bytes: Uint8Array): ImageFileInfo {
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const n = bytes.length;
   let width = 0, height = 0, components = 3;
-  let jfifDpi: number | null = null;
-  let exif: number | null = null;
+  let jfif: { x: number; y: number | null } | null = null;
+  let exif: { x: number; y: number | null } | null = null;
   let hasIcc = false;
   let hasAdobe = false; // APP14: Adobe CMYK JPEGs store inverted samples
 
@@ -127,12 +159,13 @@ export function analyzeJpeg(bytes: Uint8Array): ImageFileInfo {
         components = bytes[dataOff + 5];
       }
     } else if (marker === 0xe0) {
-      // APP0 JFIF: density units + X density
+      // APP0 JFIF: density units + X / Y density
       if (has(10) && ascii(bytes, dataOff, 4) === 'JFIF') {
         const units = bytes[dataOff + 7];
         const xd = dv.getUint16(dataOff + 8);
-        if (units === 1 && xd > 0) jfifDpi = xd;
-        else if (units === 2 && xd > 0) jfifDpi = Math.round(xd * 2.54);
+        const yd = has(12) ? dv.getUint16(dataOff + 10) : 0;
+        const k = units === 1 ? 1 : units === 2 ? 2.54 : 0;
+        if (k && xd > 0) jfif = { x: xd * k, y: yd > 0 ? yd * k : null };
       }
     } else if (marker === 0xe1) {
       // APP1 Exif: "Exif\0\0" followed by a TIFF header
@@ -155,7 +188,7 @@ export function analyzeJpeg(bytes: Uint8Array): ImageFileInfo {
   return {
     format: 'jpeg', width, height, colorSpace, hasAlpha: false,
     // a JFIF density wins when it states real units; Exif fills the gap
-    embeddedDpi: jfifDpi ?? exif,
+    ...density((jfif ?? exif)?.x ?? null, (jfif ?? exif)?.y ?? null),
     hasIccProfile: hasIcc, iccName: null, hasAdobeMarker: hasAdobe,
   };
 }

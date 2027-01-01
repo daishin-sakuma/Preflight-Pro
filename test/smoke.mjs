@@ -5,6 +5,10 @@
 //  objstm.pdf -> expects findings from objects stored in a compressed object stream
 //  small.png  -> expects RGB + サイズ(解像度)不足 errors
 //  marks.pdf / marks-bad.pdf -> printer's marks outside the bleed box are not judged; problems inside the artwork still are
+//  nine-pages.pdf / long.pdf -> no verdict while pages are unmeasured; a problem on a late page is found
+//                   whichever page is on screen
+//  user-unit.pdf -> sizes, placed size, resolution and line widths follow /UserUnit
+//  trns-*.png -> transparency that is not an alpha channel, judged from the decoded pixels
 //  ja-JP browser -> sent from / to /ja, Japanese UI / findings / report, language switch in place
 //                   (address and title follow), stored choice, guide and licence pages per language
 // Run with: npm run test:e2e            (against `next dev`)
@@ -55,9 +59,20 @@ try {
   page.on('console', (m) => { if (/Content Security Policy|Content-Security-Policy/i.test(m.text())) csp.push(m.text().slice(0, 300)); });
   // nothing may be requested from another origin — "files never leave the browser"
   const external = [];
+  // … and what is requested from this origin is static files only: nothing
+  // is sent (no request body, no query string), and no address carries
+  // anything of the file being checked. (The dev server has its own
+  // development requests, so this is judged on the export run.)
+  const uploads = [];
   page.on('request', (r) => {
     const u = r.url();
-    if (!u.startsWith(`http://localhost:${PORT}/`) && !/^(data|blob):/.test(u)) external.push(u.slice(0, 200));
+    if (/^(data|blob):/.test(u)) return;
+    if (!u.startsWith(`http://localhost:${PORT}/`)) { external.push(u.slice(0, 200)); return; }
+    if (!EXPORT) return;
+    const { search, pathname } = new URL(u);
+    if (r.method() !== 'GET' || r.postData() || search || /\.(pdf|ai|png|jpe?g)$/i.test(pathname) && !/^\/(logo|og-|favicon|apple-touch|web-app)/.test(pathname)) {
+      uploads.push(`${r.method()} ${u.slice(0, 160)}`);
+    }
   });
 
   // Record every Worker the page starts, so a worker that silently fails to
@@ -229,6 +244,97 @@ try {
   await expect('marks-bad.pdf', '4-color solid');
   await expect('marks-bad.pdf', 'registration color');
 
+  // ---- nine-pages.pdf: the only problem is on page 9, beyond the pages measured up front ----
+  await upload('nine-pages.pdf');
+  {
+    // whatever is shown first, it is never a pass: page 9 is either still
+    // unmeasured (no verdict) or already measured (the error)
+    const first = await page.locator('.summaryBanner').getAttribute('class');
+    /\b(incomplete|fail)\b/.test(first)
+      ? ok(`nine-pages.pdf: no pass before every page is measured (${first.replace('summaryBanner ', '')})`)
+      : fail(`nine-pages.pdf: first verdict was “${first}”`);
+    // the remaining page is measured without being opened
+    await page.waitForSelector('.summaryBanner.fail', { timeout: 30000 }).catch(() => {});
+    await expect('nine-pages.pdf', '1 low-resolution placed image(s)');
+    await expect('nine-pages.pdf', 'Pages: 9');
+    await expect('nine-pages.pdf', 'Page 1 / 9');
+    (await bodyHas('not measured yet')) ? fail('nine-pages.pdf: still reports unmeasured pages') : ok('nine-pages.pdf: all pages measured, nothing left pending');
+  }
+
+  // ---- long.pdf: 104 pages, too long to measure unasked ----
+  await upload('long.pdf');
+  {
+    (await page.locator('.summaryBanner.incomplete').count()) > 0
+      ? ok('long.pdf: no verdict while pages are unmeasured') : fail('long.pdf: a verdict was given with 96 pages unmeasured');
+    await expect('long.pdf', '96 of 104 pages not measured yet');
+    await expect('long.pdf', 'No placed images found on the pages measured');
+    (await bodyHas('All checks passed')) || (await bodyHas('Ready to submit')) || (await bodyHas('vector only'))
+      ? fail('long.pdf: claims a result for the whole file') : ok('long.pdf: nothing is stated about the unmeasured pages');
+    // the report can be made at any time, and says the same
+    const [dl] = await Promise.all([
+      page.waitForEvent('download', { timeout: 60000 }),
+      page.getByRole('button', { name: 'PDF report' }).click(),
+    ]);
+    (await dl.failure()) === null ? ok('long.pdf: report downloads while pages are unmeasured') : fail('long.pdf: report download failed');
+
+    // open the last page and leave it again at once: its measurement must
+    // reach the verdict although page 1 is the one on screen when it completes
+    await page.getByRole('tab', { name: '2D proof' }).click();
+    await page.keyboard.press('ArrowLeft');
+    await page.keyboard.press('ArrowRight');
+    await page.waitForSelector('.summaryBanner.fail', { timeout: 30000 }).catch(() => {});
+    await expect('long.pdf', 'Page 1 / 104');
+    await expect('long.pdf', 'Pages: 104');
+    {
+      // (page 104 and, as the other side of its sheet, page 103 were rendered)
+      const note = await page.locator('.sbNote').innerText().catch(() => '');
+      /^9[45] of 104 pages not measured yet/.test(note)
+        ? ok(`long.pdf: the error is shown together with what is still unmeasured (“${note}”)`)
+        : fail(`long.pdf: banner note is “${note}”`);
+    }
+
+    await page.getByRole('button', { name: 'Measure all pages' }).click();
+    await page.waitForFunction(() => !document.querySelector('.sbNote') && !document.querySelector('.sbBusy'), null, { timeout: 120000 }).catch(() => {});
+    (await page.locator('.summaryBanner.fail').count()) > 0 && !(await bodyHas('not measured yet')) && (await bodyHas('1 low-resolution placed image(s)'))
+      ? ok('long.pdf: “Measure all pages” completes the verdict (1 low-resolution image, nothing counted twice)')
+      : fail('long.pdf: verdict not complete after measuring all pages');
+    // previews are a cache: a page dropped from it is drawn again when opened
+    const cached = await page.evaluate(() => performance.memory ? Math.round(performance.memory.usedJSHeapSize / 1048576) : null);
+    await page.keyboard.press('ArrowRight');
+    await page.waitForFunction(() => document.body.innerText.includes('Page 2 / 104') && !!document.querySelector('.zoomLayer canvas')?.width, null, { timeout: 30000 }).catch(() => {});
+    const dims = await page.locator('.zoomLayer canvas').first().evaluate((c) => [c.width, c.height]);
+    dims[0] > 100 && dims[1] > dims[0]
+      ? ok(`long.pdf: a page is shown after the whole document was measured (${dims.join('×')}${cached ? `, JS heap ${cached}MB` : ''})`)
+      : fail(`long.pdf: page 2 not drawn (${dims.join('×')})`);
+  }
+
+  // ---- user-unit.pdf: one user-space unit is 2pt on page 1 ----
+  await upload('user-unit.pdf');
+  await expect('user-unit.pdf', '239.9×239.9mm');               // TrimBox 340 units × 2pt
+  await expect('user-unit.pdf', 'lowest 36dpi, placed at 51×51mm');
+  await expect('user-unit.pdf', 'Detected 2 rule(s) thinner than 0.25pt');
+  await expect('user-unit.pdf', 'Mixed page sizes');
+  {
+    // the preview is rendered at the same scale the geometry is in: the page
+    // fills the canvas (a unit applied twice or not at all would not)
+    await page.getByRole('tab', { name: '2D proof' }).click();
+    await sleep(800);
+    const dims = await page.locator('.zoomLayer canvas').first().evaluate((c) => [c.width, c.height]);
+    Math.abs(dims[0] - 2200) <= 2 && Math.abs(dims[1] - 2200) <= 2
+      ? ok(`user-unit.pdf: page rendered once at the physical size (${dims.join('×')})`)
+      : fail(`user-unit.pdf: preview is ${dims.join('×')}, expected 2200×2200`);
+    await page.screenshot({ path: 'test/out-user-unit.png' });
+  }
+
+  // ---- PNG transparency without an alpha channel ----
+  await upload('trns-palette.png');
+  await expect('trns-palette.png', 'Transparency (alpha) present');
+  await expect('trns-palette.png', 'transparent palette entry');
+  await upload('trns-unused.png');
+  await expect('trns-unused.png', 'no transparent pixels');
+  await upload('trns-opaque.png');
+  (await bodyHas('ransparen')) ? fail('trns-opaque.png: transparency reported for an opaque tRNS') : ok('trns-opaque.png: an all-opaque tRNS is not reported');
+
   // ---- small.png ----
   await upload('small.png');
   await expect('small.png', 'Size (resolution) too low');
@@ -289,6 +395,20 @@ try {
       ? ok('ja: Japanese browser is sent from / to /ja, which is in Japanese')
       : fail('ja: landing page is not in Japanese ' + JSON.stringify({ ...st0, path: path() }));
     await jp.screenshot({ path: 'test/out-ja-landing.png' });
+
+    // unmeasured pages are reported in Japanese too
+    await jp.setInputFiles('input[type=file]', join(root, 'test/fixtures', 'long.pdf'));
+    await jp.waitForSelector('.confirmCheck', { timeout: 30000 });
+    await jp.getByRole('button', { name: 'チェック', exact: true }).click();
+    await jp.waitForSelector('.summaryBanner', { timeout: 90000 });
+    {
+      const body = await text();
+      (await jp.locator('.summaryBanner.incomplete').count()) > 0 && body.includes('104 ページ中 96 ページが未測定です')
+        && body.includes('まだ合否を判定できません') && body.includes('すべてのページを測定') && !/not measured|Measure all/.test(body)
+        ? ok('ja long.pdf: unmeasured pages are counted at the top, no verdict')
+        : fail('ja long.pdf: banner is “' + (await jp.locator('.summaryBanner').innerText()).replace(/\n/g, ' / ') + '”');
+    }
+    await jp.locator('header').getByRole('button', { name: 'トップに戻る' }).click();
 
     await jp.setInputFiles('input[type=file]', join(root, 'test/fixtures', 'bad.pdf'));
     await jp.waitForSelector('.confirmCheck', { timeout: 30000 });
@@ -378,8 +498,21 @@ try {
   errs.length === 0 ? ok('no page errors') : fail('page errors: ' + errs.join(' | '));
   external.length === 0 ? ok('no requests to other origins') : fail('external requests: ' + [...new Set(external)].join(' | '));
   if (EXPORT) {
+    uploads.length === 0
+      ? ok('requests to this origin are plain GETs of static files (no body, no query, no file data)')
+      : fail('unexpected same-origin requests: ' + [...new Set(uploads)].slice(0, 6).join(' | '));
+  }
+  if (EXPORT) {
     const header = (await page.request.get(`http://localhost:${PORT}/`)).headers()['content-security-policy'];
     header ? ok('Content-Security-Policy header is served') : fail('no Content-Security-Policy header');
+    // every header vercel.json sets is on the pages, the scripts and the pdf.js worker alike
+    const want = JSON.parse(readFileSync(join(root, 'vercel.json'), 'utf8')).headers.flatMap((h) => h.headers);
+    const missing = [];
+    for (const path of ['/', '/ja', '/guide/bleed', '/pdfjs/pdf.worker.min.mjs', '/sitemap.xml']) {
+      const got = (await page.request.get(`http://localhost:${PORT}${path}`)).headers();
+      for (const h of want) if (got[h.key.toLowerCase()] !== h.value) missing.push(`${path}: ${h.key}`);
+    }
+    missing.length === 0 ? ok(`all ${want.length} security headers are served on pages and assets`) : fail('headers not served: ' + missing.join(' | '));
     csp.length === 0 ? ok('no Content-Security-Policy violations') : fail('CSP violations: ' + [...new Set(csp)].join(' | '));
   }
   await browser.close();

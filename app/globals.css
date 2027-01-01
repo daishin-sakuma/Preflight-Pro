@@ -707,12 +707,22 @@ a.logo { text-decoration: none; }
 .summaryBanner.pass { background: color-mix(in srgb, var(--ok) 6%, var(--panel)); border-color: color-mix(in srgb, var(--ok) 22%, var(--border)); }
 .summaryBanner.warn { background: color-mix(in srgb, var(--warn) 7%, var(--panel)); border-color: color-mix(in srgb, var(--warn) 24%, var(--border)); }
 .summaryBanner.fail { background: color-mix(in srgb, var(--err) 7%, var(--panel)); border-color: color-mix(in srgb, var(--err) 26%, var(--border)); }
+/* not every page measured yet / part of the file could not be checked:
+   neither a pass nor a fail, so it takes no severity colour */
+.summaryBanner.incomplete { background: color-mix(in srgb, var(--info) 8%, var(--panel)); border-color: color-mix(in srgb, var(--info) 30%, var(--border)); }
 .sbIcon { display: inline-flex; flex: 0 0 20px; width: 20px; height: 20px; }
 .sbIcon svg { width: 20px; height: 20px; display: block; }
 .summaryBanner.pass .sbIcon { color: var(--ok); }
 .summaryBanner.warn .sbIcon { color: var(--warn); }
 .summaryBanner.fail .sbIcon { color: var(--err); }
-.sbText { color: var(--text); }
+.summaryBanner.incomplete .sbIcon { color: var(--muted); }
+.sbText { color: var(--text); min-width: 0; }
+/* what is still missing from the verdict (unmeasured / unmeasurable pages) */
+.sbNote {
+  display: block; margin-top: var(--space-1);
+  font-size: var(--fs-sm); font-weight: var(--fw-regular); color: var(--muted);
+}
+.sbBusy { font-size: var(--fs-sm); font-weight: var(--fw-regular); color: var(--muted); white-space: nowrap; }
 .summaryBanner .chips { display: flex; align-items: center; gap: var(--space-8); margin-left: auto; font-size: var(--fs-sm); }
 .chip {
   display: inline-flex; align-items: center; gap: var(--space-3);
@@ -900,6 +910,7 @@ a.logo { text-decoration: none; }
   pointer-events: none;
 }
 .pageLoading .orbit { margin: 0; }
+.pageFailed p { margin: 0; font-size: var(--fs-sm); color: var(--text); }
 .zoomCtl {
   position: absolute; top: var(--space-5); right: var(--space-5);
   z-index: 6;

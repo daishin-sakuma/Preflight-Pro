@@ -368,3 +368,97 @@ function buildPdfOrdered(entries, rootNum) {
   chunks.push(L(`startxref\n${xrefPos}\n%%EOF\n`));
   writeFileSync(join(dir, 'objstm.pdf'), Buffer.concat(chunks));
 }
+
+// ---------------------------------------------------------------------------
+// nine-pages.pdf — eight empty A4 pages, then a ninth with one 72×72px image
+// placed at 72×72pt (72dpi). The only problem of the file sits beyond the
+// pages measured up front: the file must not pass before page 9 is measured.
+// long.pdf — the same with 104 pages: too long to be measured unasked.
+// ---------------------------------------------------------------------------
+for (const [name, N] of [['nine-pages.pdf', 9], ['long.pdf', 104]]) {
+  const kids = Array.from({ length: N }, (_, i) => `${3 + i} 0 R`).join(' ');
+  const contentNum = 3 + N, imageNum = 4 + N;
+  const objs = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    `<< /Type /Pages /Kids [${kids}] /Count ${N} /MediaBox [0 0 612.28 858.9] >>`,
+  ];
+  for (let i = 0; i < N; i++) {
+    const box = '/TrimBox [8.5 8.5 603.78 850.4] /BleedBox [0 0 612.28 858.9]';
+    objs.push(i === N - 1
+      ? `<< /Type /Page /Parent 2 0 R ${box} /Resources << /XObject << /I ${imageNum} 0 R >> >> /Contents ${contentNum} 0 R >>`
+      : `<< /Type /Page /Parent 2 0 R ${box} /Resources << >> >>`);
+  }
+  const content = 'q 72 0 0 72 100 100 cm /I Do Q';
+  objs.push(`<< /Length ${content.length} >>\nstream\n${content}\nendstream`);
+  const px = 'a'.repeat(72 * 72);
+  objs.push(`<< /Type /XObject /Subtype /Image /Width 72 /Height 72 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length ${px.length} >>\nstream\n${px}\nendstream`);
+  writeFileSync(join(dir, name), buildPdf(objs));
+}
+
+// ---------------------------------------------------------------------------
+// user-unit.pdf — /UserUnit 2: one user-space unit is 2pt. The 360×360 page
+// is 720×720pt (254mm); the 72×72px image placed at 72×72 units is 144pt
+// (50.8mm) wide = 36dpi; the 0.2-unit rule is 0.4pt (not a hairline), the
+// 0.1-unit rule is 0.2pt (a hairline).
+// A second page has no UserUnit, is rotated 90° and does not start at 0,0.
+// ---------------------------------------------------------------------------
+{
+  const c1 = 'q 72 0 0 72 0 0 cm /I Do Q\n0 0 0 1 K\n0.2 w 100 100 m 300 100 l S\n0.1 w 100 200 m 300 200 l S';
+  const c2 = '0 0 0 1 K\n0.2 w 120 120 m 300 120 l S';
+  const px = 'a'.repeat(72 * 72);
+  const objs = [
+    '<< /Type /Catalog /Pages 2 0 R /Version /1.7 >>',
+    '<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>',
+    '<< /Type /Page /Parent 2 0 R /UserUnit 2 /MediaBox [0 0 360 360] /TrimBox [10 10 350 350] /Resources << /XObject << /I 5 0 R >> >> /Contents 4 0 R >>',
+    `<< /Length ${c1.length} >>\nstream\n${c1}\nendstream`,
+    `<< /Type /XObject /Subtype /Image /Width 72 /Height 72 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length ${px.length} >>\nstream\n${px}\nendstream`,
+    '<< /Type /Page /Parent 2 0 R /Rotate 90 /MediaBox [100 100 460 640] /Resources << >> /Contents 7 0 R >>',
+    `<< /Length ${c2.length} >>\nstream\n${c2}\nendstream`,
+  ];
+  writeFileSync(join(dir, 'user-unit.pdf'), buildPdf(objs));
+}
+
+// ---------------------------------------------------------------------------
+// PNGs with transparency that is not an alpha channel, and with a different
+// resolution per axis.
+// ---------------------------------------------------------------------------
+{
+  const table = new Int32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c;
+  }
+  const crc32 = (buf) => {
+    let c = -1;
+    for (const b of buf) c = table[(c ^ b) & 0xff] ^ (c >>> 8);
+    return (c ^ -1) >>> 0;
+  };
+  const chunk = (type, data) => {
+    const t = Buffer.from(type, 'latin1');
+    const len = Buffer.alloc(4); len.writeUInt32BE(data.length);
+    const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(Buffer.concat([t, data])));
+    return Buffer.concat([len, t, data, crc]);
+  };
+  const SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  // 2×1 pixels of the given colour type; `rows` is the raw scanline data
+  const png = (colorType, rows, extra = []) => {
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(2, 0); ihdr.writeUInt32BE(1, 4);
+    ihdr[8] = 8; ihdr[9] = colorType;
+    return Buffer.concat([SIG, chunk('IHDR', ihdr), ...extra, chunk('IDAT', deflateSync(Buffer.from(rows))), chunk('IEND', Buffer.alloc(0))]);
+  };
+  const plte = chunk('PLTE', Buffer.from([255, 0, 0, 0, 0, 255]));
+  // indexed colour, first palette entry fully transparent, and used
+  writeFileSync(join(dir, 'trns-palette.png'), png(3, [0, 0, 1], [plte, chunk('tRNS', Buffer.from([0, 255]))]));
+  // … the transparent entry exists but no pixel uses it
+  writeFileSync(join(dir, 'trns-unused.png'), png(3, [0, 1, 1], [plte, chunk('tRNS', Buffer.from([0, 255]))]));
+  // … a tRNS chunk that makes nothing transparent
+  writeFileSync(join(dir, 'trns-opaque.png'), png(3, [0, 0, 1], [plte, chunk('tRNS', Buffer.from([255, 255]))]));
+  // truecolour with one colour keyed out
+  writeFileSync(join(dir, 'trns-key.png'), png(2, [0, 255, 0, 0, 0, 0, 255], [chunk('tRNS', Buffer.from([0, 255, 0, 0, 0, 0]))]));
+  // 300dpi across, 150dpi down
+  const phys = Buffer.alloc(9);
+  phys.writeUInt32BE(11811, 0); phys.writeUInt32BE(5906, 4); phys[8] = 1;
+  writeFileSync(join(dir, 'phys-xy.png'), png(2, [0, 255, 0, 0, 0, 0, 255], [chunk('pHYs', phys)]));
+}

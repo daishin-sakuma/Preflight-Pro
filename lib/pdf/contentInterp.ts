@@ -209,6 +209,9 @@ interface RunOpts {
   // than that: what lies wholly outside is printer's marks — crop and
   // registration marks, colour bars, slug text — and is not judged.
   area?: number[];
+  // points per user-space unit on this page (/UserUnit, default 1): widths
+  // measured in user space are converted to points before they are judged
+  unit?: number;
 }
 
 // tint from which the registration colour counts as a 4-colour solid
@@ -269,6 +272,7 @@ function createInterp(
     let lastName: string | null = null;
 
     const area = o.area;
+    const unit = o.unit && o.unit > 0 ? o.unit : 1;
     const inArt = (b: BBox): boolean =>
       !area || (b.n > 0 && b.x1 > area[0] + 0.5 && b.x0 < area[2] - 0.5 && b.y1 > area[1] + 0.5 && b.y0 < area[3] - 0.5);
     const closeSub = () => {
@@ -400,7 +404,7 @@ function createInterp(
           addMarker('overprint', path, lt('Overprint', 'オーバープリント'));
         }
         if (inside) locate(p, false);
-        const eff = st.lineWidth * ctmScale();
+        const eff = st.lineWidth * ctmScale() * unit;   // points on paper
         // (crop and registration marks are fine lines by design)
         if (inside && eff > 0 && eff < 0.25) {
           hairlineCount++;
@@ -561,7 +565,7 @@ function createInterp(
             activeForms.add(num);
             const inner = cloneState(st);
             if (x.matrix) inner.ctm = mul(x.matrix as Mat, st.ctm);
-            run(x.text, { page, res: x.res ?? res, state: inner, markers: o.markers, depth: o.depth + 1, area });
+            run(x.text, { page, res: x.res ?? res, state: inner, markers: o.markers, depth: o.depth + 1, area, unit });
             activeForms.delete(num);
             break;
           }
@@ -678,7 +682,7 @@ export function interpretScan(raw: RawScanResult): ContentStats {
   const pageObjs = new Set<number>();
   raw.pages.forEach((pg, i) => {
     for (const n of pg.contentObjs) pageObjs.add(n);
-    interp.run(pg.text, { page: i + 1, res: pg.res, state: initialState(), markers: true, depth: 0, area: artworkArea(pg.boxes) });
+    interp.run(pg.text, { page: i + 1, res: pg.res, state: initialState(), markers: true, depth: 0, area: artworkArea(pg.boxes), unit: pg.userUnit });
   });
   // Drawing code no page reached (tiling patterns, annotation appearances,
   // Type 3 glyphs, unused forms): its colours still count, but it has no

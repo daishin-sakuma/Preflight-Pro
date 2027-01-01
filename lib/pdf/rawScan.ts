@@ -37,6 +37,10 @@ export interface PageBoxes {
 export interface PageInfo {
   boxes: PageBoxes;                  // unrotated user space, inheritance applied
   rotate: number;                    // 0 / 90 / 180 / 270 (clockwise)
+  // /UserUnit: the size of one user-space unit in 1/72 inch (default 1). Every
+  // length in user space — the boxes above, placed sizes, line widths — is
+  // this many points on paper. Not inherited (ISO 32000-1 Table 30).
+  userUnit: number;
   contentObjs: number[];             // content stream object numbers, in order
   text: string;                      // decoded content streams, concatenated
   res: ResourceSet;
@@ -630,6 +634,10 @@ export function rawScanPdf(bytes: Uint8Array): RawScanResult {
     const n = a?.match(/[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?/g)?.map(Number);
     return n && n.length >= 4 && n.slice(0, 4).every(Number.isFinite) ? normBox(n.slice(0, 4)) : undefined;
   };
+  const userUnitOf = (v: Val | undefined): number => {
+    const n = v ? parseFloat(valText(v)) : NaN;
+    return Number.isFinite(n) && n > 0 ? n : 1;
+  };
   const walkPages = (): PageInfo[] | null => {
     // the catalog: last /Root in the file (trailer or cross-reference stream)
     let root = -1;
@@ -677,6 +685,7 @@ export function rawScanPdf(bytes: Uint8Array): RawScanResult {
           art: boxFrom(top.get('ArtBox')),
         },
         rotate: cur.rotate % 90 === 0 ? cur.rotate : 0,
+        userUnit: userUnitOf(top.get('UserUnit')),
         contentObjs,
         text: contentObjs.map((n) => decoded.get(n) ?? '').join('\n'),
         res: buildResources(cur.res) ?? { cs: {}, fonts: {}, gs: {}, xobj: {} },

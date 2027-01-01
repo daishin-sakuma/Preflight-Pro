@@ -8,6 +8,7 @@
 
      Spacing   var(--space-1 … --space-12)   2,4,6,8,10,12,14,16,20,24,32,40
      Type      var(--fs-2xs … --fs-lg)       10,11,12,13(base),14,16
+               var(--fs-read/xl/2xl)         15,20,26 — long-form pages only
      Weight    var(--fw-regular/medium/semibold/bold)  400/500/600/700
      Radius    var(--radius-xs/sm/md/lg/full)          3/4/6/10/999
      Tracking  var(--tracking-wide/caps)
@@ -67,6 +68,10 @@
   --fs-base: 13px;
   --fs-md: 14px;
   --fs-lg: 16px;
+  /* long-form reading (guide articles): body / section heading / page title */
+  --fs-read: 15px;
+  --fs-xl: 20px;
+  --fs-2xl: 26px;
 
   /* ---- font weights ---- */
   --fw-regular: 400;
@@ -221,10 +226,19 @@ html.i18n-pending body { visibility: hidden; }
   background: none; border: none;
   color: var(--muted);
   font-size: var(--fs-sm); font-weight: var(--fw-medium); line-height: 1;
-  white-space: nowrap;
+  white-space: nowrap; text-decoration: none; cursor: pointer;
   transition: color var(--dur), opacity var(--dur);
 }
 @media (hover: hover) { .langToggle:hover { opacity: 0.6666; } }
+/* text link in the header (guide index) */
+.headerLink {
+  display: inline-flex; align-items: center; height: 30px; padding: 0 var(--space-4);
+  color: var(--muted); font-size: var(--fs-sm); font-weight: var(--fw-medium); line-height: 1;
+  white-space: nowrap; text-decoration: none;
+  transition: color var(--dur), opacity var(--dur);
+}
+.headerLink[aria-current='page'] { color: var(--text); }
+@media (hover: hover) { .headerLink:hover { opacity: 0.6666; } }
 .themeToggle {
   display: inline-flex; align-items: center; justify-content: center;
   width: 30px; height: 30px; padding: 0;   /* bare icon button, no outline */
@@ -444,6 +458,7 @@ select {
 .landing p { margin-bottom: var(--space-5); }
 .landing strong { color: var(--text); font-weight: var(--fw-semibold); }
 .landing a { color: var(--accent-strong); text-decoration: none; }
+.landing a strong { color: inherit; }
 @media (hover: hover) { .landing a:hover { opacity: 0.6666; } }
 .landingNav { display: flex; gap: var(--space-6); flex-wrap: wrap; margin-bottom: var(--space-6); font-size: var(--fs-xs); }
 .landingList { list-style: none; display: flex; flex-direction: column; gap: var(--space-3); margin-bottom: var(--space-5); }
@@ -453,7 +468,127 @@ select {
   content: ''; position: absolute; left: 0; top: calc(var(--lh-normal) * 0.5em);
   width: var(--space-3); height: 1px; background: var(--subtle);
 }
-.landingLinks { display: flex; gap: var(--space-4); flex-wrap: wrap; align-items: center; font-size: var(--fs-xs); }
+
+/* ---- site footer: the app page, the guides, licenses, the other language ---- */
+.siteFooter {
+  max-width: 720px; margin: var(--space-11) auto; padding: var(--space-8) var(--space-9) 0;
+  border-top: 1px solid var(--border);
+  display: flex; flex-direction: column; gap: var(--space-4);
+  font-size: var(--fs-sm); color: var(--subtle);
+}
+.uploadWrap .siteFooter { margin: var(--space-8) 0 0; padding: var(--space-8) var(--space-2) 0; }
+.siteFooter nav, .siteFooter p { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3) var(--space-7); }
+.siteFooter p { gap: var(--space-3) var(--space-4); }
+.siteFooter a { color: var(--muted); text-decoration: none; }
+.siteFooter nav a { font-weight: var(--fw-medium); }
+@media (hover: hover) { .siteFooter a:hover { opacity: 0.6666; } }
+
+/* ---- long-form pages (guide articles, guide index) ----
+   Reading text is a step larger than the app's own UI type. */
+.article {
+  max-width: 720px; margin: var(--space-10) auto 0; padding: 0 var(--space-9);
+  color: var(--muted); font-size: var(--fs-read); line-height: var(--lh-relaxed);
+}
+/* Japanese headings break between phrases, not in the middle of a word */
+:lang(ja) :is(h1, h2, h3) { word-break: auto-phrase; }
+.article h1 {
+  font-size: var(--fs-2xl); font-weight: var(--fw-bold); color: var(--text);
+  line-height: var(--lh-tight); margin: var(--space-6) 0 var(--space-4); text-wrap: balance;
+}
+.article h2 {
+  font-size: var(--fs-xl); font-weight: var(--fw-semibold); color: var(--text);
+  line-height: var(--lh-tight); margin: var(--space-12) 0 var(--space-6);
+}
+.article h3 {
+  font-size: var(--fs-lg); font-weight: var(--fw-semibold); color: var(--text);
+  line-height: var(--lh-tight); margin: var(--space-10) 0 var(--space-3);
+}
+/* header height (44px) + breathing room, for in-page links */
+.article [id] { scroll-margin-top: calc(44px + var(--space-8)); }
+.article p, .article ul, .article ol, .article .tableWrap, .article .figure { margin-bottom: var(--space-8); }
+.article ul, .article ol { padding-left: var(--space-9); }
+.article li + li { margin-top: var(--space-3); }
+.article strong { color: var(--text); font-weight: var(--fw-semibold); }
+/* underlined: a link inside running text must not depend on colour alone */
+.article a { color: var(--accent-strong); text-decoration: underline; text-underline-offset: 0.18em; text-decoration-thickness: 1px; }
+@media (hover: hover) { .article a:hover { opacity: 0.6666; } }
+.article code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.9em;
+  background: var(--panel-3); border: 1px solid var(--border); border-radius: var(--radius-xs);
+  padding: 0 var(--space-2);
+}
+.article .lead { font-size: var(--fs-lg); color: var(--text); }
+.articleMeta { font-size: var(--fs-sm); color: var(--subtle); }
+.breadcrumb { display: flex; align-items: center; gap: var(--space-3); font-size: var(--fs-sm); }
+.breadcrumb a { text-decoration: none; }
+.crumbSep { transform: rotate(-90deg); color: var(--subtle); }
+.toc {
+  border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--panel);
+  padding: var(--space-7) var(--space-8); margin-bottom: var(--space-8); font-size: var(--fs-md);
+}
+.article .toc ol { margin-bottom: 0; }
+.article .toc a { text-decoration: none; }
+.article .tocTitle { font-size: var(--fs-sm); font-weight: var(--fw-semibold); color: var(--subtle); margin-bottom: var(--space-3); }
+.article .note {
+  border-left: 2px solid var(--border-strong); padding-left: var(--space-7);
+  font-size: var(--fs-md);
+}
+.tableWrap { overflow-x: auto; }
+.article table { width: 100%; border-collapse: collapse; font-size: var(--fs-md); line-height: var(--lh-normal); }
+.article th, .article td { text-align: left; vertical-align: top; padding: var(--space-4) var(--space-6); border-bottom: 1px solid var(--border); }
+.article th:first-child, .article td:first-child { padding-left: 0; }
+.article thead th { color: var(--text); font-weight: var(--fw-semibold); border-bottom-color: var(--border-strong); }
+.article tbody th { color: var(--text); font-weight: var(--fw-medium); }
+
+/* invitation to run the check */
+.cta {
+  display: flex; align-items: center; justify-content: space-between; gap: var(--space-9);
+  border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--panel);
+  padding: var(--space-8) var(--space-9); margin: var(--space-12) 0 var(--space-8);
+}
+.article .cta p { margin: 0; font-size: var(--fs-md); line-height: var(--lh-normal); }
+.article .cta .ctaTitle { font-size: var(--fs-lg); font-weight: var(--fw-semibold); color: var(--text); margin-bottom: var(--space-2); }
+.article .cta .btn { display: inline-flex; flex: none; color: var(--accent-fg, #fff); text-decoration: none; }
+@media (max-width: 560px) { .cta { flex-direction: column; align-items: flex-start; } }
+
+/* list of guides (index page, related guides) */
+.article .guideList { list-style: none; padding: 0; display: grid; gap: var(--space-4); }
+.guideList li {
+  display: flex; flex-direction: column; gap: var(--space-2);
+  border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--panel);
+  padding: var(--space-7) var(--space-8);
+}
+.article .guideList li + li { margin-top: 0; }
+.article .guideList a { font-size: var(--fs-lg); font-weight: var(--fw-semibold); text-decoration: none; line-height: var(--lh-tight); }
+.guideList span { font-size: var(--fs-md); line-height: var(--lh-normal); }
+
+/* diagrams (components/GuideFigures.tsx). Sizes inside the SVG are drawing
+   units of its 640-wide viewBox, not UI type. */
+.figure {
+  border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--panel);
+  padding: var(--space-6);
+}
+.figure svg { display: block; width: 100%; height: auto; }
+.figure figcaption { margin-top: var(--space-4); font-size: var(--fs-sm); line-height: var(--lh-normal); color: var(--subtle); }
+.figPaper { fill: #fff; stroke: var(--border-strong); stroke-width: 1; }
+.figBleed { fill: rgba(40, 110, 240, .35); }
+.figArt { fill: #35507a; }
+.figArtBleed { fill: #5877a6; }
+.figLine { fill: none; stroke: #a7adb8; stroke-width: 6; stroke-linecap: round; }
+.figSafe { fill: none; stroke: #0d9488; stroke-width: 1.5; stroke-dasharray: 2 4; }
+.figTrim { fill: none; stroke: #e11d48; stroke-width: 1.5; stroke-dasharray: 7 4; }
+.figLeader { fill: none; stroke: var(--subtle); stroke-width: 1; }
+.figDot { fill: var(--text); }
+.figText { fill: var(--text); font-size: 15px; }
+.figTitle { fill: var(--text); font-size: 15px; font-weight: 600; }
+.figCyan { fill: #00a3e0; }
+.figYellow { fill: #ffd400; }
+.figGreen { fill: #00a651; }
+.figWhiteText { fill: #fff; font-size: 56px; font-weight: 700; }
+.figGhostText { fill: none; stroke: rgba(255, 255, 255, .6); stroke-width: 1; stroke-dasharray: 3 3; font-size: 56px; font-weight: 700; }
+.figPxA { fill: #5b7db1; }
+.figPxB { fill: #89a6d1; }
+.figFrame { fill: none; stroke: var(--text); stroke-width: 1; }
 
 /* /licenses: name · use · license id */
 a.logo { text-decoration: none; }

@@ -5,7 +5,8 @@
 //  objstm.pdf -> expects findings from objects stored in a compressed object stream
 //  small.png  -> expects RGB + サイズ(解像度)不足 errors
 //  marks.pdf / marks-bad.pdf -> printer's marks outside the bleed box are not judged; problems inside the artwork still are
-//  ja-JP browser -> Japanese UI / findings / report, language switch, stored choice
+//  ja-JP browser -> sent from / to /ja, Japanese UI / findings / report, language switch in place
+//                   (address and title follow), stored choice, guide and licence pages per language
 // Run with: npm run test:e2e            (against `next dev`)
 //           npm run test:e2e:export     (builds, then tests the static export in
 //                                        out/ served with the vercel.json headers —
@@ -273,11 +274,20 @@ try {
       stored: localStorage.getItem('preflight-pro:locale'),
     }));
 
+    const path = () => new URL(jp.url()).pathname;
+    const toEnglish = jp.locator('header').getByRole('link', { name: 'Switch to English', exact: true });
+    const toJapanese = jp.locator('header').getByRole('link', { name: '日本語に切り替える', exact: true });
+
+    // the home page sends a Japanese browser to the Japanese version
     await jp.goto(`http://localhost:${PORT}/`, { waitUntil: 'networkidle' });
-    await jp.waitForFunction(() => document.documentElement.lang === 'ja' && !document.documentElement.classList.contains('i18n-pending'), null, { timeout: 30000 });
-    (await jp.getByRole('button', { name: 'Switch to English', exact: true }).innerText()) === 'English' && /塗り足し/.test(await text())
-      ? ok('ja: Japanese browser → Japanese UI, page revealed after the switch')
-      : fail('ja: landing page is not in Japanese');
+    await jp.waitForURL(`http://localhost:${PORT}/ja`, { timeout: 30000 });
+    await jp.waitForLoadState('networkidle');
+    const st0 = await state();
+    st0.lang === 'ja' && !st0.pending && (await toEnglish.innerText()) === 'English'
+      && (await toEnglish.getAttribute('href')) === '/' && /塗り足し/.test(await text())
+      && /入稿データチェック/.test(await jp.title())
+      ? ok('ja: Japanese browser is sent from / to /ja, which is in Japanese')
+      : fail('ja: landing page is not in Japanese ' + JSON.stringify({ ...st0, path: path() }));
     await jp.screenshot({ path: 'test/out-ja-landing.png' });
 
     await jp.setInputFiles('input[type=file]', join(root, 'test/fixtures', 'bad.pdf'));
@@ -306,29 +316,60 @@ try {
 
     // switching language re-words the findings without analysing again
     const posts = await jp.evaluate(() => window.__posts);
-    await jp.getByRole('button', { name: 'Switch to English', exact: true }).click();
+    await toEnglish.click();
     await jp.waitForFunction(() => document.body.innerText.includes('RGB color present'), null, { timeout: 15000 });
     body = await text();
     const st = await state();
     st.lang === 'en' && st.stored === 'en' && !/塗り足しなし|設定を変更/.test(body)
       && (await jp.evaluate(() => window.__posts)) === posts
-      && (await jp.getByRole('button', { name: '日本語に切り替える', exact: true }).innerText()) === '日本語'
+      && (await toJapanese.innerText()) === '日本語'
       ? ok('ja → en: findings re-worded in place, no re-analysis, choice stored')
       : fail('ja → en switch: ' + JSON.stringify(st));
+    path() === '/' && /PDF Preflight/.test(await jp.title())
+      ? ok('ja → en: the address and the tab title follow to the English version')
+      : fail(`ja → en: address ${path()}, title ${await jp.title()}`);
 
     // the stored choice wins over the browser language, with nothing hidden
     await jp.reload({ waitUntil: 'networkidle' });
     const st2 = await state();
-    st2.lang === 'en' && !st2.pending && /Drop|Check/.test(await text())
+    st2.lang === 'en' && !st2.pending && path() === '/' && /Drop|Check/.test(await text())
       ? ok('reload: the stored choice (English) wins over the browser language')
-      : fail('reload: ' + JSON.stringify(st2));
+      : fail('reload: ' + JSON.stringify({ ...st2, path: path() }));
 
-    // /licenses follows the language too
-    await jp.evaluate(() => localStorage.setItem('preflight-pro:locale', 'ja'));
+    // the language link in the footer switches the app in place as well
+    await jp.evaluate(() => { window.__sameDocument = true; });
+    await jp.locator('footer').getByRole('link', { name: '日本語', exact: true }).click();
+    await jp.waitForFunction(() => document.documentElement.lang === 'ja', null, { timeout: 15000 });
+    path() === '/ja' && (await jp.evaluate(() => window.__sameDocument === true)) && (await state()).stored === 'ja'
+      ? ok('footer language link: switched in place, address is /ja')
+      : fail(`footer language link: address ${path()}`);
+
+    // every other page is the version that was asked for: a Japanese browser
+    // with Japanese stored still reads the English guide at its own address
+    await jp.goto(`http://localhost:${PORT}/guide/bleed`, { waitUntil: 'networkidle' });
+    let h1 = await jp.locator('h1').innerText();
+    path() === '/guide/bleed' && (await state()).lang === 'en' && /bleed/i.test(h1)
+      ? ok('guide: the English article stays at its address for a Japanese visitor')
+      : fail(`guide: ${path()} “${h1}”`);
+    // … and offers the Japanese one as a link
+    await toJapanese.click();
+    await jp.waitForURL(`http://localhost:${PORT}/ja/guide/bleed`, { timeout: 30000 });
+    h1 = await jp.locator('h1').innerText();
+    (await state()).lang === 'ja' && /塗り足し/.test(h1) && (await jp.locator('.article svg').count()) > 0
+      && (await jp.locator('.article a[href="/ja"]').count()) > 0
+      ? ok('guide: language link leads to the Japanese article, with its figure and a link to the tool')
+      : fail(`guide ja: “${h1}”`);
+    await jp.goto(`http://localhost:${PORT}/ja/guide`, { waitUntil: 'networkidle' });
+    (await jp.locator('main a[href^="/ja/guide/"]').count()) >= 11
+      ? ok('guide index: lists the articles') : fail('guide index: articles missing');
+
+    // licences: one page per language
+    await jp.goto(`http://localhost:${PORT}/ja/licenses`, { waitUntil: 'networkidle' });
+    (await state()).lang === 'ja' && /ライセンス/.test(await text()) && /PDF の解析とレンダリング/.test(await text())
+      ? ok('ja: /ja/licenses is in Japanese') : fail('ja: /ja/licenses is not in Japanese');
     await jp.goto(`http://localhost:${PORT}/licenses`, { waitUntil: 'networkidle' });
-    await jp.waitForFunction(() => document.documentElement.lang === 'ja' && !document.documentElement.classList.contains('i18n-pending'), null, { timeout: 30000 });
-    /ライセンス/.test(await text()) && /PDF の解析とレンダリング/.test(await text())
-      ? ok('ja: /licenses is in Japanese') : fail('ja: /licenses is not in Japanese');
+    path() === '/licenses' && (await state()).lang === 'en' && /PDF parsing and rendering|Licenses/.test(await text())
+      ? ok('en: /licenses stays in English') : fail(`en: /licenses → ${path()}`);
 
     jpErrs.length === 0 ? ok('ja: no page errors or hydration mismatches') : fail('ja page errors: ' + jpErrs.join(' | '));
     await ctx.close();

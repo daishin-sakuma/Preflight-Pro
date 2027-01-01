@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
 import type { AnalysisResult, Finding, MarkerKind, Settings } from '@/lib/types';
 import { DEFAULT_SETTINGS, MAX_FILE_BYTES, MM_PER_PT, designScale, pageRenderScale, sanitizeSettings } from '@/lib/types';
@@ -11,10 +11,14 @@ import Preview2D, { type Preview2DHandle } from '@/components/Preview2D';
 import { MARKER_STYLE, markerLabel, renderOverlays, applyWhiteOverprintSim } from '@/lib/overlay';
 import SettingsForm from '@/components/SettingsForm';
 import LangToggle from '@/components/LangToggle';
+import SiteFooter from '@/components/SiteFooter';
+import { HOME_FAQ } from '@/content/home';
+import { inline } from '@/lib/md';
 import {
-  L, lt, tx, detectLocale, errorText, getLocale, setLocale, storeLocale,
+  L, lt, tx, errorText, setLocale, storeLocale,
   type Locale, type LText,
 } from '@/lib/i18n';
+import { HOME_META, localePath, localeUrl } from '@/lib/site';
 import { IconCheck, IconNotEqual, IconWarn, IconX } from '@/components/Icons';
 import type { ViewCommand, Zoom3DApi, PaperFinish, FoldMode } from '@/components/Preview3D';
 
@@ -153,14 +157,21 @@ function compositedFullPage(
   };
 }
 
-export default function Home() {
+export interface GuideLink { slug: string; title: string }
+
+interface Props {
+  initialLocale: Locale;
+  /** Titles of the guide articles in both languages, for the links on the landing page. */
+  guides: Record<Locale, GuideLink[]>;
+}
+
+export default function HomeApp({ initialLocale, guides }: Props) {
   // ---- language ----
-  // After a page load the first render is English, so it matches the exported
-  // HTML (getLocale() is 'en' until something sets it; on a client-side
-  // navigation it is already the language in use). The visitor's language is
-  // applied right after mount. The module state in lib/i18n.ts is set on every
-  // render, before any L() below, so it always matches the React state.
-  const [locale, setLocaleState] = useState<Locale>(getLocale);
+  // The page starts in the language of its URL (/ is English, /ja Japanese),
+  // which is also the language of the exported HTML. The module state in
+  // lib/i18n.ts is set on every render, before any L() below, so it always
+  // matches the React state.
+  const [locale, setLocaleState] = useState<Locale>(initialLocale);
   setLocale(locale);
 
   const [phase, setPhase] = useState<Phase>('upload');
@@ -177,17 +188,7 @@ export default function Home() {
   const analyzedFileRef = useRef<File | null>(null); // file behind the current result
   const analyzedSettingsRef = useRef<Settings>(DEFAULT_SETTINGS); // settings that result was judged with
   useEffect(() => {
-    const l = detectLocale();
-    if (l !== locale) setLocaleState(l);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-  useEffect(() => {
-    const root = document.documentElement;
-    root.lang = locale;
-    // The inline script in app/layout.tsx hid the page for a Japanese visitor:
-    // show it once it is in the language it was hidden for (not on the English
-    // first render, or that would flash for a frame).
-    if (locale === detectLocale()) root.classList.remove('i18n-pending');
+    document.documentElement.lang = locale;
     // The findings are text in the language they were generated in: re-derive
     // them from the analysis that is already there.
     if (!resultRef.current) return;
@@ -197,10 +198,16 @@ export default function Home() {
     });
     return () => { cancelled = true; };
   }, [locale]);
+  // The language switch is a link to the other version of the page, but here
+  // it switches in place, so a loaded file and its results are kept: the text
+  // changes, and the address and the tab title follow to the other version
+  // (a reload or a shared link then opens that version).
   const switchLocale = useCallback((next: Locale) => {
     setLocale(next);
     storeLocale(next);
     setLocaleState(next); // → the [locale] effect above re-derives the findings
+    window.history.replaceState(null, '', localePath(next, '/') + window.location.search + window.location.hash);
+    document.title = HOME_META[next].title;
   }, []);
   const scCloseRef = useRef<HTMLButtonElement>(null);
   const scReturnFocus = useRef<HTMLElement | null>(null);
@@ -687,6 +694,8 @@ export default function Home() {
     }
   }, [result, settings, exporting]);
 
+  const g = (slug: string) => localePath(locale, `/guide/${slug}`);
+
   return (
     <>
       <header className="header">
@@ -696,7 +705,8 @@ export default function Home() {
           <span className="mark">Preflight Pro</span>
         </button>
         <div className="headerActions">
-          <LangToggle locale={locale} onSwitch={switchLocale} />
+          <a className="headerLink" href={localePath(locale, '/guide')}>{L('Guides', 'ガイド')}</a>
+          <LangToggle locale={locale} path="/" onSwitch={switchLocale} />
           <button
             className="themeToggle"
             onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
@@ -761,7 +771,7 @@ export default function Home() {
           </div>
 
           <section className="landing">
-            <h1>{L('Print data preflight & proofing in your browser', 'ブラウザで完結する入稿データのプリフライトと校正')}</h1>
+            <h1>{L('Free online PDF preflight: check print data in your browser', 'ブラウザで完結する、無料の入稿データチェック・PDF プリフライト')}</h1>
             <p>
               {locale === 'ja' ? (<>
                 <strong>Preflight Pro</strong> は、ブラウザだけで動作する無料の入稿データ用プリフライト・校正ツールです。印刷所に入稿する前に、PDF、Adobe Illustrator (.ai)、JPEG、PNG をドロップすると、詳しいチェック結果がすぐに表示されます。登録は不要で、ファイルはどこにもアップロードされません。解析はすべてブラウザ内で行われるため、入稿データがお使いのコンピューターの外に出ることはありません。パンフレットを制作するデザイナーの方にも、フォトブックを作る写真家の方にも、名刺やチラシを印刷する事業者の方にも、ブラウザでのプリフライトと校正は、費用のかかる刷り直しにつながる問題を事前に見つけるのに役立ちます。
@@ -782,8 +792,10 @@ export default function Home() {
               <a href="#how">{L('How it works', '使い方')}</a>
               <a href="#formats">{L('File types', '対応ファイル')}</a>
               <a href="#why">{L('Why preflight', 'プリフライトの必要性')}</a>
+              <a href="#limits">{L('Limits', 'できないこと')}</a>
               <a href="#glossary">{L('Print glossary', '印刷用語集')}</a>
               <a href="#privacy">{L('Privacy', 'プライバシー')}</a>
+              <a href="#guides">{L('Guides', 'ガイド')}</a>
               <a href="#faq">{L('FAQ', 'よくある質問')}</a>
             </nav>
 
@@ -799,12 +811,15 @@ export default function Home() {
               </>)}
             </p>
             <ul className="landingList">
-              <li><strong>{L('Color mode', 'カラーモード')}</strong>{L(' — detects RGB objects that should be CMYK, plus spot colors and ICC profiles that may shift on press.', ' — CMYK にすべき RGB オブジェクトのほか、印刷で色が変わるおそれのある特色や ICC プロファイルを検出します。')}</li>
-              <li><strong>{L('Total ink coverage (TAC)', '総インキ量 (TAC)')}</strong>{L(' — flags colors that exceed your ink limit and 4-color / rich blacks that can smear or set off.', ' — インキ上限を超える色や、にじみや裏移りの原因になる4色ベタ、リッチブラックを検出します。')}</li>
-              <li><strong>{L('Bleed & trim size', '塗り足しと仕上がりサイズ')}</strong>{L(' — verifies the finished size and that enough bleed is present so no white edges appear after cutting.', ' — 仕上がりサイズと、断裁後に白フチが出ないだけの塗り足しがあるかを確認します。')}</li>
-              <li><strong>{L('Overprint', 'オーバープリント')}</strong>{L(' — finds overprint and white-overprint (knockout) that looks fine on screen but can vanish in print.', ' — 画面では問題なく見えても印刷で消えることのある、オーバープリントと白ノセを検出します。')}</li>
-              <li><strong>{L('Fonts', 'フォント')}</strong>{L(' — checks that every font is embedded or converted to outlines so text is not substituted at the shop.', ' — 印刷所で別のフォントに置き換わらないよう、すべてのフォントが埋め込みまたはアウトライン化されているかを確認します。')}</li>
-              <li><strong>{L('Image resolution', '画像解像度')}</strong>{L(' — calculates the effective DPI of placed images against your required resolution to avoid blurry output.', ' — 配置画像の実効解像度を算出して必要解像度と比較し、ぼやけた仕上がりを防ぎます。')}</li>
+              <li><a href={g('rgb-vs-cmyk')}><strong>{L('Color mode', 'カラーモード')}</strong></a>{L(' — detects RGB objects that should be CMYK, plus spot colors and ICC profiles that may shift on press.', ' — CMYK にすべき RGB オブジェクトのほか、印刷で色が変わるおそれのある特色や ICC プロファイルを検出します。')}</li>
+              <li><a href={g('total-ink-coverage')}><strong>{L('Total ink coverage (TAC)', '総インキ量 (TAC)')}</strong></a>{L(' — flags colors that exceed your ink limit, and estimates the ink in images so you can see the heavy areas on the page.', ' — インキ上限を超える色を検出します。画像のインキ量も推定し、濃い部分をページ上で確認できます。')}</li>
+              <li><a href={g('rich-black')}><strong>{L('Blacks', '黒の種類')}</strong></a>{L(' — tells K100, rich black, 4-color black and registration color apart, and flags the ones that smear, set off or blur small text.', ' — K100、リッチブラック、4色ベタ、レジストレーションカラーを見分け、にじみや裏移り、文字のぼやけの原因になるものを指摘します。')}</li>
+              <li><a href={g('bleed')}><strong>{L('Bleed & trim size', '塗り足しと仕上がりサイズ')}</strong></a>{L(' — verifies the finished size and that enough bleed is present so no white edges appear after cutting.', ' — 仕上がりサイズと、断裁後に白フチが出ないだけの塗り足しがあるかを確認します。')}</li>
+              <li><a href={g('overprint')}><strong>{L('Overprint', 'オーバープリント')}</strong></a>{L(' — finds overprint and white overprint that looks fine on screen but can vanish in print, and simulates the printed result.', ' — 画面では問題なく見えても印刷で消えることのある、オーバープリントと白ノセを検出し、印刷したときの見え方を再現します。')}</li>
+              <li><a href={g('font-embedding')}><strong>{L('Fonts', 'フォント')}</strong></a>{L(' — checks that every font is embedded or converted to outlines so text is not substituted at the shop.', ' — 印刷所で別のフォントに置き換わらないよう、すべてのフォントが埋め込みまたはアウトライン化されているかを確認します。')}</li>
+              <li><a href={g('image-resolution')}><strong>{L('Image resolution', '画像解像度')}</strong></a>{L(' — calculates the effective DPI of placed images against your required resolution to avoid blurry output.', ' — 配置画像の実効解像度を算出して必要解像度と比較し、ぼやけた仕上がりを防ぎます。')}</li>
+              <li><a href={g('hairlines')}><strong>{L('Hairlines', '極細線')}</strong></a>{L(' — counts lines thinner than 0.25 pt, which can break up or disappear on press.', ' — 印刷でかすれたり消えたりするおそれのある、0.25pt 未満の線を数えます。')}</li>
+              <li><a href={g('pdf-x')}><strong>{L('PDF standard', 'PDF の規格')}</strong></a>{L(' — reports the PDF/X version, the output intent and whether transparency is used.', ' — PDF/X のバージョン、出力インテント、透明効果の使用の有無を報告します。')}</li>
             </ul>
             <p>
               {locale === 'ja' ? (<>
@@ -862,16 +877,26 @@ export default function Home() {
               </>)}
             </p>
 
+            <h2 id="limits">{L('What it does not do', 'Preflight Pro でできないこと')}</h2>
+            <ul className="landingList">
+              <li>{L('It does not change your file. It shows what is wrong and where; you correct it in the application the file was made with.', 'ファイルの修正は行いません。どこに何の問題があるかを示すツールです。修正は、データを作成したアプリで行います。')}</li>
+              <li>{L('It does not know your print shop’s own rules. Limits differ between shops and products, so set the bleed, ink limit and resolution your shop asks for.', '印刷所ごとの基準は反映されていません。基準は印刷所や商品によって異なるため、塗り足し、インキ上限、解像度は入稿先の指定に合わせて設定してください。')}</li>
+              <li>{L('The preview is not a color proof. Colors on a screen differ from ink on paper.', 'プレビューは色校正の代わりにはなりません。画面の色と、紙に刷ったインキの色は異なります。')}</li>
+              <li>{L('Ink coverage inside images is an estimate. Vector colors are read exactly from the file.', '画像のインキ量は推定値です。ベクターオブジェクトの色は、ファイルから正確に読み取ります。')}</li>
+              <li>{L('Password-protected PDFs, files over 500 MB and Illustrator files saved without PDF compatibility cannot be analysed.', 'パスワードで保護された PDF、500MB を超えるファイル、PDF 互換なしで保存した Illustrator ファイルは解析できません。')}</li>
+              <li>{L('It does not read the text. Spelling, prices, dates and QR codes still need a human check.', '文章の内容は確認しません。誤字、価格、日付、QR コードは、人の目で確かめる必要があります。')}</li>
+            </ul>
+
             <h2 id="glossary">{L('Print glossary', '印刷用語集')}</h2>
             <ul className="landingList">
-              <li><strong>{L('Bleed', '塗り足し')}</strong>{L(' — extra artwork (usually 3\u00a0mm) extending past the trim so no white edge shows after cutting.', ' — 断裁後に白フチが出ないよう、仕上がり線の外側まで伸ばしておく絵柄 (通常は3mm)。')}</li>
-              <li><strong>{L('Trim', '仕上がりサイズ')}</strong>{L(' — the final cut line; the finished size of the printed piece.', ' — 断裁後の印刷物の最終的なサイズ。断裁する位置が仕上がり線です。')}</li>
+              <li><a href={g('bleed')}><strong>{L('Bleed', '塗り足し')}</strong></a>{L(' — extra artwork (usually 3\u00a0mm) extending past the trim so no white edge shows after cutting.', ' — 断裁後に白フチが出ないよう、仕上がり線の外側まで伸ばしておく絵柄 (通常は3mm)。')}</li>
+              <li><a href={g('crop-marks')}><strong>{L('Trim', '仕上がりサイズ')}</strong></a>{L(' — the final cut line; the finished size of the printed piece.', ' — 断裁後の印刷物の最終的なサイズ。断裁する位置が仕上がり線です。')}</li>
               <li><strong>{L('Safe area', '文字安全域')}</strong>{L(' — a margin inside the trim where important text and logos should stay.', ' — 仕上がり線の内側に設ける余白。重要な文字やロゴはこの内側に収めます。')}</li>
-              <li><strong>{L('TAC / total ink coverage', '総インキ量 (TAC)')}</strong>{L(' — the sum of C, M, Y and K percentages; too high and ink will not dry.', ' — C、M、Y、K の網点%の合計。高すぎるとインキが乾きにくくなります。')}</li>
-              <li><strong>{L('Overprint', 'オーバープリント')}</strong>{L(' — printing one ink on top of another instead of knocking it out; white overprint can disappear.', ' — 下の色を抜かずに、インキを重ねて刷ること。白のオーバープリント (白ノセ) は印刷で消えることがあります。')}</li>
-              <li><strong>{L('Rich black', 'リッチブラック')}</strong>{L(' — black mixed from several inks for a deeper tone; risky for small text.', ' — 複数のインキを掛け合わせた深みのある黒。小さな文字には不向きです。')}</li>
-              <li><strong>{L('Effective resolution (DPI)', '実効解像度 (dpi)')}</strong>{L(' — an image’s real resolution at its placed size, which drops as you scale it up.', ' — 配置サイズでの画像の実際の解像度。拡大するほど低くなります。')}</li>
-              <li><strong>{L('CMYK vs RGB', 'CMYK と RGB')}</strong>{L(' — presses print in CMYK, so RGB artwork is converted and vivid colors can look duller.', ' — 印刷は CMYK で行うため、RGB のデータは変換され、鮮やかな色がくすんで見えることがあります。')}</li>
+              <li><a href={g('total-ink-coverage')}><strong>{L('TAC / total ink coverage', '総インキ量 (TAC)')}</strong></a>{L(' — the sum of C, M, Y and K percentages; too high and ink will not dry.', ' — C、M、Y、K の網点%の合計。高すぎるとインキが乾きにくくなります。')}</li>
+              <li><a href={g('overprint')}><strong>{L('Overprint', 'オーバープリント')}</strong></a>{L(' — printing one ink on top of another instead of knocking it out; white overprint can disappear.', ' — 下の色を抜かずに、インキを重ねて刷ること。白のオーバープリント (白ノセ) は印刷で消えることがあります。')}</li>
+              <li><a href={g('rich-black')}><strong>{L('Rich black', 'リッチブラック')}</strong></a>{L(' — black mixed from several inks for a deeper tone; risky for small text.', ' — 複数のインキを掛け合わせた深みのある黒。小さな文字には不向きです。')}</li>
+              <li><a href={g('image-resolution')}><strong>{L('Effective resolution (DPI)', '実効解像度 (dpi)')}</strong></a>{L(' — an image’s real resolution at its placed size, which drops as you scale it up.', ' — 配置サイズでの画像の実際の解像度。拡大するほど低くなります。')}</li>
+              <li><a href={g('rgb-vs-cmyk')}><strong>{L('CMYK vs RGB', 'CMYK と RGB')}</strong></a>{L(' — presses print in CMYK, so RGB artwork is converted and vivid colors can look duller.', ' — 印刷は CMYK で行うため、RGB のデータは変換され、鮮やかな色がくすんで見えることがあります。')}</li>
             </ul>
 
             <h2 id="privacy">{L('Private by design', 'プライバシーを前提とした設計')}</h2>
@@ -886,37 +911,25 @@ export default function Home() {
               </>)}
             </p>
 
-            <h2 id="faq">{L('Frequently asked questions', 'よくある質問')}</h2>
-            <h3>{L('Is Preflight Pro free?', 'Preflight Pro は無料ですか？')}</h3>
-            <p>{L('Yes. Preflight Pro is completely free and does not require an account.', 'はい。Preflight Pro は完全に無料で、アカウントも不要です。')}</p>
-            <h3>{L('Are my files uploaded anywhere?', 'ファイルはどこかにアップロードされますか？')}</h3>
-            <p>{locale === 'ja'
-              ? <>いいえ。プリフライトと校正はすべてブラウザ内で行われ、サーバーには何も送信されません。詳しくは<a href="#privacy">プライバシー</a>をご覧ください。</>
-              : <>No. All preflight and proofing happens locally in your browser; nothing is sent to a server. See <a href="#privacy">privacy</a>.</>}</p>
-            <h3>{L('Does it replace the print shop’s own check?', '印刷所のデータチェックの代わりになりますか？')}</h3>
-            <p>{L('No. It is a pre-submission self-check to catch common issues early; the shop still performs its official inspection.', 'いいえ。よくある問題を早めに見つけるための、入稿前のセルフチェックです。正式なデータチェックは印刷所が行います。')}</p>
-            <h3>{L('Which files can I check?', 'どのファイルをチェックできますか？')}</h3>
-            <p>{locale === 'ja'
-              ? <>PDF、Adobe Illustrator (.ai)、JPEG、PNG です。詳しくは<a href="#formats">対応ファイル形式</a>をご覧ください。</>
-              : <>PDF, Adobe Illustrator (.ai), JPEG and PNG — see <a href="#formats">supported file types</a>.</>}</p>
-
-            <p className="landingLinks">
-              <span>
-                {L('Created by', '制作:')}{' '}
-                <a href="https://fxx.huruike.com" target="_blank" rel="noopener noreferrer">Daishin Sakuma</a>
-              </span>
-              <span aria-hidden="true">·</span>
-              <span>{L('Share:', '共有:')}</span>
-              <a href="https://twitter.com/intent/tweet?url=https%3A%2F%2Fpreflight-pro.vercel.app&text=Preflight%20Pro%20%E2%80%94%20check%20your%20print%20data%20in%20the%20browser"
-                target="_blank" rel="noopener noreferrer">X</a>
-              <a href="https://www.facebook.com/sharer/sharer.php?u=https%3A%2F%2Fpreflight-pro.vercel.app"
-                target="_blank" rel="noopener noreferrer">Facebook</a>
-              <a href="https://www.linkedin.com/sharing/share-offsite/?url=https%3A%2F%2Fpreflight-pro.vercel.app"
-                target="_blank" rel="noopener noreferrer">LinkedIn</a>
-              <span aria-hidden="true">·</span>
-              <a href="/licenses">{L('Licenses', 'ライセンス')}</a>
+            <h2 id="guides">{L('Print data guides', '入稿データのガイド')}</h2>
+            <p>
+              {L('Each check has a short guide that explains the problem, the usual requirement and how to fix it.', 'チェック項目ごとに、問題の内容、一般的な基準、直し方を解説したガイドがあります。')}
             </p>
+            <ul className="landingList">
+              {guides[locale].map((it) => (
+                <li key={it.slug}><a href={g(it.slug)}>{it.title}</a></li>
+              ))}
+            </ul>
+
+            <h2 id="faq">{L('Frequently asked questions', 'よくある質問')}</h2>
+            {HOME_FAQ[locale].map((it) => (
+              <Fragment key={it.q}>
+                <h3>{it.q}</h3>
+                <p>{inline(it.a, locale)}</p>
+              </Fragment>
+            ))}
           </section>
+          <SiteFooter locale={locale} path="/" onSwitch={switchLocale} />
         </div>
       )}
 

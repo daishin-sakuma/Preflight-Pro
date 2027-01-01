@@ -4,7 +4,7 @@
 //   node test/seo.mjs
 //
 // For every page: one <h1>, a title and a description of sensible length, a
-// canonical that is the page's own address, hreflang that names both language
+// canonical that is the page's own address, the manifest of its language, hreflang that names both language
 // versions and x-default and is returned by the other version, <html lang>
 // that matches the language of the text, share-image tags, and structured data
 // that parses. Across pages: the sitemap lists exactly the pages that exist,
@@ -71,6 +71,7 @@ for (const file of files) {
     canonical: attr(links.find((l) => attr(l, 'rel') === 'canonical') ?? '', 'href'),
     alternates: Object.fromEntries(links.filter((l) => attr(l, 'rel') === 'alternate' && attr(l, 'hrefLang') !== undefined)
       .map((l) => [attr(l, 'hrefLang'), attr(l, 'href')])),
+    manifest: attr(links.find((l) => attr(l, 'rel') === 'manifest') ?? '', 'href'),
     ogImage: meta('og:image', 'property'),
     ogUrl: meta('og:url', 'property'),
     ogLocale: meta('og:locale', 'property'),
@@ -106,6 +107,7 @@ for (const p of indexable) {
   if (p.ogLocale !== (ja ? 'ja_JP' : 'en_US')) problems.push(`og:locale ${p.ogLocale}`);
   if (!p.ogImage || !p.ogImage.endsWith(ja ? '/og-ja.png' : '/og-en.png')) problems.push(`og:image ${p.ogImage}`);
   if (p.twitterCard !== 'summary_large_image') problems.push(`twitter:card ${p.twitterCard}`);
+  if (p.manifest !== (ja ? '/ja/manifest.webmanifest' : '/manifest.webmanifest')) problems.push(`manifest ${p.manifest}`);
 
   // hreflang: en, ja and x-default; this page is one of them; the other version says the same
   const alt = p.alternates;
@@ -161,6 +163,18 @@ for (const [d, where] of descriptions) if (where.length > 1) fail(`same descript
     : withRedirect.includes('/') ? ok('the language redirect is on English pages only and checks for the home page')
     : fail('the English home page has no language redirect');
   /p==='\/'\|\|p==='\/index\.html'/.test(pages.get('/').html) ? ok('the redirect only acts on /') : fail('the redirect is not limited to /');
+}
+
+// ---- web app manifests ---------------------------------------------------
+for (const [file, lang, start, name] of [
+  ['manifest.webmanifest', 'en', '/', /print data/],
+  ['ja/manifest.webmanifest', 'ja', '/ja', /入稿データ/],
+]) {
+  try {
+    const m = JSON.parse(readFileSync(join(OUT, file), 'utf8'));
+    m.lang === lang && m.start_url === start && m.scope === '/' && name.test(m.name) && m.icons?.every((i) => existsSync(join(OUT, i.src)))
+      ? ok(`/${file}: ${lang}, opens ${start}`) : fail(`/${file}: ${JSON.stringify({ lang: m.lang, start: m.start_url, name: m.name })}`);
+  } catch (e) { fail(`/${file}: ${e.message}`); }
 }
 
 // ---- sitemap ---------------------------------------------------------------

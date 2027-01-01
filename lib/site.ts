@@ -34,9 +34,14 @@ export function basePath(pathname: string): string {
 }
 
 /** Defaults every page inherits from its root layout. */
+// The web app manifest of each language (lib/manifest.ts).
+export const manifestPath = (locale: Locale): string =>
+  locale === 'ja' ? '/ja/manifest.webmanifest' : '/manifest.webmanifest';
+
 export function rootMetadata(locale: Locale): Metadata {
   return {
     metadataBase: new URL(SITE_URL),
+    manifest: manifestPath(locale),
     title: { default: SITE_NAME, template: `%s | ${SITE_NAME}` },
     applicationName: SITE_NAME,
     authors: [{ name: AUTHOR.name, url: AUTHOR.url }],

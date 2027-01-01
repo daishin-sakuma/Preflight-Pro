@@ -3,11 +3,11 @@
 // Body of the licenses page (/licenses, /ja/licenses). The language comes
 // from the URL; the page file passes it in.
 
-import Link from 'next/link';
 import groups from '@/lib/licenses.json';
-import LangToggle from '@/components/LangToggle';
+import SiteFooter from '@/components/SiteFooter';
+import SiteHeader from '@/components/SiteHeader';
 import { L, setLocale, type Locale } from '@/lib/i18n';
-import { localePath, REPO_URL } from '@/lib/site';
+import { REPO_URL } from '@/lib/site';
 
 // both languages come from lib/licenses.json (scripts/gen-licenses.mjs)
 type Item = { name: string; use: string; useJa: string; license: string; url: string; version?: string };
@@ -17,20 +17,10 @@ const TRADEMARKS_URL = `${REPO_URL}/blob/main/TRADEMARKS.md`;
 
 export default function LicensesView({ locale }: { locale: Locale }) {
   setLocale(locale); // before any L() below
-  const home = localePath(locale, '/');
 
   return (
     <>
-      <header className="header">
-        <Link className="logo" href={home} title={L('Back to Preflight Pro', 'Preflight Pro に戻る')}>
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img className="logoImg" src="/logo.png" alt={L('Preflight Pro logo', 'Preflight Pro のロゴ')} width={20} height={20} />
-          <span className="mark">Preflight Pro</span>
-        </Link>
-        <div className="headerActions">
-          <LangToggle locale={locale} path="/licenses" />
-        </div>
-      </header>
+      <SiteHeader locale={locale} path="/licenses" />
       <main className="uploadWrap single">
         <section className="landing">
           <h1>{L('Licenses', 'ライセンス')}</h1>
@@ -79,8 +69,8 @@ export default function LicensesView({ locale }: { locale: Locale }) {
               </ul>
             </div>
           ))}
-          <p className="landingLinks"><Link href={home}>{L('Back to Preflight Pro', 'Preflight Pro に戻る')}</Link></p>
         </section>
+        <SiteFooter locale={locale} path="/licenses" />
       </main>
     </>
   );

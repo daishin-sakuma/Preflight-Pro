@@ -177,6 +177,20 @@ for (const [file, lang, start, name] of [
   } catch (e) { fail(`/${file}: ${e.message}`); }
 }
 
+// ---- card images ---------------------------------------------------------
+// A link shared on a social network keeps the image address it was given on
+// that day, and the network fetches it again whenever its own copy has
+// expired. Every address a card image ever had must therefore keep answering:
+// the two below were the image addresses before each language got its own.
+{
+  const isPng = (f) => existsSync(join(OUT, f)) && readFileSync(join(OUT, f)).subarray(1, 4).toString('latin1') === 'PNG';
+  const current = ['og-en.png', 'og-ja.png'], former = ['opengraph-image.png', 'twitter-image.png'];
+  const gone = [...current, ...former].filter((f) => !isPng(f));
+  gone.length === 0
+    ? ok(`card images are served at their current and former addresses (${current.length + former.length})`)
+    : fail('card image missing: ' + gone.join(', '));
+}
+
 // ---- sitemap ---------------------------------------------------------------
 {
   const xml = readFileSync(join(OUT, 'sitemap.xml'), 'utf8');
